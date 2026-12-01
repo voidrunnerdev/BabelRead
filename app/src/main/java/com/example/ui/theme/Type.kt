@@ -9,8 +9,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 
 val ComicNeueFontFamily = FontFamily(
-    Font(R.font.comic_neue, FontWeight.Normal),
-    Font(R.font.comic_neue, FontWeight.Bold)
+    Font(R.font.balsamiq_sans_regular, FontWeight.Normal),
+    Font(R.font.balsamiq_sans_bold, FontWeight.Bold)
 )
 
 val BangersFontFamily = FontFamily(

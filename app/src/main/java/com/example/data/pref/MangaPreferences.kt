@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.example.data.web.WebSite
 import com.example.i18n.AppLanguages
 import com.example.i18n.TranslationLanguages
+import com.example.service.DetectorModel
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
@@ -113,7 +114,7 @@ class MangaPreferences(private val context: Context) {
         val BRIGHTNESS_LOCK = booleanPreferencesKey("brightness_lock")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val TRANSLATION_ENGINE = stringPreferencesKey("translation_engine") // "Otomatik", "Gemini", "DeepL", "ML Kit", "Google", "MyMemory"
-        val OCR_ENGINE = stringPreferencesKey("ocr_engine") // "ML Kit", "PP-OCRv5"
+        val OCR_ENGINE = stringPreferencesKey("ocr_engine") // "ML Kit", "PP-OCRv5 EN", "PP-OCRv5"
         val TRANSLATION_TARGET_LANG = stringPreferencesKey("translation_target_lang")
         val TRANSLATION_SOURCE_LANG = stringPreferencesKey("translation_source_lang")
         val RECENT_TRANSLATION_LANGS = stringPreferencesKey("recent_translation_langs")
@@ -126,9 +127,11 @@ class MangaPreferences(private val context: Context) {
         val TURKISH_CHAR_CONVERT = booleanPreferencesKey("turkish_char_convert")
         val DOWNLOAD_LOCATION = stringPreferencesKey("download_location") // "Dahili", "Harici"
         val CACHE_SIZE_LIMIT = intPreferencesKey("cache_size_limit") // in MB
+        val TRANSLATION_CACHE_TTL_DAYS = intPreferencesKey("translation_cache_ttl_days") // 7, 30, 0 (süresiz)
         val NOTIFICATION_NEW_CHAPTER = booleanPreferencesKey("notification_new_chapter")
         val UPDATE_CHECK_INTERVAL = intPreferencesKey("update_check_interval") // 6, 12, 24 saat
         val YOLO_AI_ENABLED = booleanPreferencesKey("yolo_ai_enabled")
+        val DETECTOR_MODEL_TYPE = stringPreferencesKey("detector_model_type") // "yolo11s_seg", "rtdetr_v2"
         val CONFIDENCE_THRESHOLD = floatPreferencesKey("confidence_threshold")
         val DEBUG_MODE = booleanPreferencesKey("debug_mode")
         val UI_LANGUAGE = stringPreferencesKey("ui_language")
@@ -150,7 +153,19 @@ class MangaPreferences(private val context: Context) {
     val brightnessLock: Flow<Boolean> = context.dataStore.data.map { it[BRIGHTNESS_LOCK] ?: false }
     val keepScreenOn: Flow<Boolean> = context.dataStore.data.map { it[KEEP_SCREEN_ON] ?: true }
     val translationEngine: Flow<String> = context.dataStore.data.map { it[TRANSLATION_ENGINE] ?: "Otomatik" }
-    val ocrEngine: Flow<String> = context.dataStore.data.map { it[OCR_ENGINE] ?: "ML Kit" }
+    val ocrEngine: Flow<String> = context.dataStore.data.map {
+        val raw = it[OCR_ENGINE] ?: "ML Kit"
+        if (
+            raw.equals("PARSeq", ignoreCase = true) ||
+            raw.equals("PARSeq EN", ignoreCase = true) ||
+            raw.equals("PP-OCRv5 EN", ignoreCase = true)
+        ) {
+            "PP-OCRv5 EN"
+        } else {
+            raw
+        }
+    }
+    val translationCacheTtlDays: Flow<Int> = context.dataStore.data.map { it[TRANSLATION_CACHE_TTL_DAYS] ?: 30 }
     val translationTargetLang: Flow<String> = context.dataStore.data.map {
         it[TRANSLATION_TARGET_LANG] ?: TranslationLanguages.defaultTargetCode()
     }
@@ -175,7 +190,12 @@ class MangaPreferences(private val context: Context) {
     val notificationNewChapter: Flow<Boolean> = context.dataStore.data.map { it[NOTIFICATION_NEW_CHAPTER] ?: true }
     val updateCheckInterval: Flow<Int> = context.dataStore.data.map { it[UPDATE_CHECK_INTERVAL] ?: 12 }
     val yoloAiEnabled: Flow<Boolean> = context.dataStore.data.map { it[YOLO_AI_ENABLED] ?: true }
-    val confidenceThreshold: Flow<Float> = context.dataStore.data.map { it[CONFIDENCE_THRESHOLD] ?: 0.35f }
+    val detectorModelType: Flow<String> = context.dataStore.data.map {
+        DetectorModel.fromId(it[DETECTOR_MODEL_TYPE]).id
+    }
+    val confidenceThreshold: Flow<Float> = context.dataStore.data.map {
+        it[CONFIDENCE_THRESHOLD] ?: DetectorModel.fromId(it[DETECTOR_MODEL_TYPE]).defaultConfidence
+    }
     val debugMode: Flow<Boolean> = context.dataStore.data.map { it[DEBUG_MODE] ?: false }
     val uiLanguage: Flow<String> = context.dataStore.data.map { it[UI_LANGUAGE] ?: AppLanguages.SYSTEM }
     val hiddenMangaIds: Flow<Set<String>> = context.dataStore.data.map { it[HIDDEN_MANGA_IDS] ?: emptySet() }
@@ -229,7 +249,20 @@ class MangaPreferences(private val context: Context) {
     }
 
     suspend fun setOcrEngine(value: String) {
-        context.dataStore.edit { it[OCR_ENGINE] = value }
+        val normalized = if (
+            value.equals("PARSeq", ignoreCase = true) ||
+            value.equals("PARSeq EN", ignoreCase = true) ||
+            value.equals("PP-OCRv5 EN", ignoreCase = true)
+        ) {
+            "PP-OCRv5 EN"
+        } else {
+            value
+        }
+        context.dataStore.edit { it[OCR_ENGINE] = normalized }
+    }
+
+    suspend fun setTranslationCacheTtlDays(days: Int) {
+        context.dataStore.edit { it[TRANSLATION_CACHE_TTL_DAYS] = days }
     }
 
     suspend fun setTranslationBubbleStyle(value: String) {
@@ -328,6 +361,17 @@ class MangaPreferences(private val context: Context) {
 
     suspend fun setYoloAiEnabled(value: Boolean) {
         context.dataStore.edit { it[YOLO_AI_ENABLED] = value }
+    }
+
+    suspend fun setDetectorModelType(value: String) {
+        val normalized = DetectorModel.fromId(value).id
+        context.dataStore.edit { prefs ->
+            val current = DetectorModel.fromId(prefs[DETECTOR_MODEL_TYPE]).id
+            prefs[DETECTOR_MODEL_TYPE] = normalized
+            if (!current.equals(normalized, ignoreCase = true) || prefs[CONFIDENCE_THRESHOLD] == null) {
+                prefs[CONFIDENCE_THRESHOLD] = DetectorModel.fromId(normalized).defaultConfidence
+            }
+        }
     }
 
     suspend fun setConfidenceThreshold(value: Float) {

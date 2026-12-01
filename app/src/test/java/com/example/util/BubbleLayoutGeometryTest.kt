@@ -61,11 +61,12 @@ class BubbleLayoutGeometryTest {
     }
 
     @Test
-    fun `partially outside anchor is rejected instead of clipped`() {
+    fun `partially outside anchor unions with bubble via cover text region`() {
         val bubble = Rect(0, 0, 100, 100)
         val anchor = Rect(90, 90, 150, 150)
 
-        assertNull(BubbleLayoutGeometry.centeredLayoutBox(anchor, bubble))
+        val result = BubbleLayoutGeometry.centeredLayoutBox(anchor, bubble)
+        assertEquals(Rect(23, 23, 128, 128), result)
     }
 
     @Test
@@ -266,5 +267,31 @@ class BubbleLayoutGeometryTest {
         val oversized = Rect(-50, -50, 150, 150)
 
         assertEquals(bounds, BubbleLayoutGeometry.recenterInside(oversized, bounds))
+    }
+
+    @Test
+    fun `twin bubble top and bottom lobes maintain separated target boxes`() {
+        val tallBubble = Rect(0, 0, 100, 400)
+        val topAnchor = Rect(20, 30, 80, 90)
+        val botAnchor = Rect(20, 310, 80, 370)
+
+        val topTarget = BubbleLayoutGeometry.centeredLayoutBox(topAnchor, tallBubble)!!
+        val botTarget = BubbleLayoutGeometry.centeredLayoutBox(botAnchor, tallBubble)!!
+
+        assertTrue("Top target must remain in top lobe", topTarget.centerY() < tallBubble.centerY())
+        assertTrue("Bottom target must remain in bottom lobe", botTarget.centerY() > tallBubble.centerY())
+        assertTrue("Top and bottom targets must not collide", topTarget.bottom <= botTarget.top)
+    }
+
+    @Test
+    fun `rectangular box uses safeRectangle with wider available width`() {
+        val box = Rect(0, 0, 200, 300)
+        val anchor = Rect(80, 50, 120, 250)
+
+        val ovalTarget = BubbleLayoutGeometry.centeredLayoutBox(anchor, box, isRectangular = false)!!
+        val rectTarget = BubbleLayoutGeometry.centeredLayoutBox(anchor, box, isRectangular = true)!!
+
+        assertTrue("Rectangular envelope must be wider than oval envelope", rectTarget.width() > ovalTarget.width())
+        assertTrue("Rectangular envelope should utilize safe rectangle", rectTarget.width() >= 180)
     }
 }

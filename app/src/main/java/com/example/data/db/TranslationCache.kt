@@ -8,6 +8,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import com.example.service.TextBlockObj
+import com.example.util.ContourScanlineProfile
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -72,6 +73,9 @@ interface TranslationCacheDao {
     @Query("UPDATE translated_page_cache SET byteSize = :size WHERE chapterId = :chapterId AND pageIndex = :pageIndex")
     suspend fun updateByteSize(chapterId: String, pageIndex: Int, size: Long)
 
+    @Query("UPDATE translated_page_cache SET maskedPath = :maskedPath, byteSize = :size WHERE chapterId = :chapterId AND pageIndex = :pageIndex")
+    suspend fun updateMaskedPathAndSize(chapterId: String, pageIndex: Int, maskedPath: String, size: Long)
+
     @Query("DELETE FROM translated_page_cache WHERE chapterId = :chapterId AND pageIndex = :pageIndex")
     suspend fun deletePage(chapterId: String, pageIndex: Int)
 
@@ -80,6 +84,73 @@ interface TranslationCacheDao {
 
     @Query("DELETE FROM translated_page_cache WHERE createdAt < :cutoff")
     suspend fun deleteExpired(cutoff: Long): Int
+
+    @Query("UPDATE translated_page_cache SET createdAt = :accessedAt WHERE chapterId = :chapterId AND pageIndex = :pageIndex")
+    suspend fun touchPage(chapterId: String, pageIndex: Int, accessedAt: Long)
+
+    @Query("SELECT maskedPath FROM translated_page_cache WHERE substr(chapterId, 1, length(:chapterIdPrefix) + 1) = :chapterIdPrefix || '|'")
+    suspend fun pathsByChapterPrefix(chapterIdPrefix: String): List<String>
+
+    @Query("DELETE FROM translated_page_cache WHERE substr(chapterId, 1, length(:chapterIdPrefix) + 1) = :chapterIdPrefix || '|'")
+    suspend fun deleteByChapterPrefix(chapterIdPrefix: String)
+}
+
+object TranslationCacheUrlMatcher {
+
+    private val genericPageStemRegex = Regex(
+        "^(page|p|img|image|ch|chapter|scan)?[_-]?\\d{1,5}$",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Compares cached and current page URLs while tolerating rotating CDN query tokens
+     * (e.g. `?token=...`, `?expires=...`) and transient mirror hosts on remote HTTP(S) URLs.
+     * Generic filenames (`01.jpg`, `page_05.webp`) require the full URL path to match so
+     * re-uploaded chapters under a different directory do not collide with stale cache entries.
+     */
+    fun matches(cachedUrl: String, currentUrl: String): Boolean {
+        if (cachedUrl == currentUrl) return true
+        val normA = stripQueryAndFragment(cachedUrl)
+        val normB = stripQueryAndFragment(currentUrl)
+        if (normA == normB) return true
+        if (isRemoteHttp(normA) && isRemoteHttp(normB)) {
+            val pathA = extractPath(normA)
+            val pathB = extractPath(normB)
+            if (pathA.isNotBlank() && pathA == pathB) return true
+            val fileA = pathA.substringAfterLast('/')
+            val fileB = pathB.substringAfterLast('/')
+            if (fileA.isNotBlank() && fileA == fileB && !isGenericPageFileName(fileA)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun isGenericPageFileName(fileName: String): Boolean {
+        val stem = fileName.substringBeforeLast('.', fileName).trim()
+        return stem.isEmpty() || genericPageStemRegex.matches(stem)
+    }
+
+    private fun extractPath(urlWithoutQuery: String): String {
+        val afterScheme = urlWithoutQuery.substringAfter("://", "")
+        val slashIdx = afterScheme.indexOf('/')
+        return if (slashIdx >= 0) afterScheme.substring(slashIdx) else ""
+    }
+
+    /**
+     * Strips query strings and fragments from remote HTTP(S) URLs before persisting to SQLite
+     * so signed CDN tokens are not stored in plaintext or synced via cloud backup.
+     */
+    fun sanitizeForStorage(url: String): String =
+        if (isRemoteHttp(url)) stripQueryAndFragment(url) else url
+
+    private fun stripQueryAndFragment(url: String): String {
+        val noHash = url.substringBefore('#')
+        return noHash.substringBefore('?')
+    }
+
+    private fun isRemoteHttp(url: String): Boolean =
+        url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
 }
 
 object TranslationCacheCodec {
@@ -103,6 +174,23 @@ object TranslationCacheCodec {
             obj.put("ok", if (block.translationSucceeded) 1 else 0)
             obj.put("cw", block.coordinateImageWidth)
             obj.put("ch", block.coordinateImageHeight)
+            block.sampledTextColor?.let { obj.put("stc", it) }
+            block.sampledOutlineColor?.let { obj.put("soc", it) }
+            if (block.isLeftAligned) obj.put("la", 1)
+            block.contourProfile?.let { cp ->
+                if (cp.isUsable) {
+                    val cpObj = JSONObject()
+                    val lfArr = JSONArray()
+                    val rfArr = JSONArray()
+                    for (v in cp.rowLeftFractions) lfArr.put(v.toDouble())
+                    for (v in cp.rowRightFractions) rfArr.put(v.toDouble())
+                    cpObj.put("lf", lfArr)
+                    cpObj.put("rf", rfArr)
+                    cpObj.put("ox", cp.opticalCenterX.toDouble())
+                    cpObj.put("oy", cp.opticalCenterY.toDouble())
+                    obj.put("cp", cpObj)
+                }
+            }
             array.put(obj)
         }
         return array.toString()
@@ -116,6 +204,18 @@ object TranslationCacheCodec {
             val rect = rectFromJson(obj.optJSONArray("r")) ?: continue
             val bubble = rectFromJson(obj.optJSONArray("bb")) ?: rect
             val layout = rectFromJson(obj.optJSONArray("lb")) ?: bubble
+            val contourProfile = obj.optJSONObject("cp")?.let { cpObj ->
+                val lfArr = cpObj.optJSONArray("lf")
+                val rfArr = cpObj.optJSONArray("rf")
+                if (lfArr != null && rfArr != null && lfArr.length() > 0 && lfArr.length() == rfArr.length()) {
+                    val len = lfArr.length()
+                    val lf = FloatArray(len) { lfArr.optDouble(it, 0.0).toFloat() }
+                    val rf = FloatArray(len) { rfArr.optDouble(it, 1.0).toFloat() }
+                    val ox = cpObj.optDouble("ox", 0.5).toFloat()
+                    val oy = cpObj.optDouble("oy", 0.5).toFloat()
+                    ContourScanlineProfile(lf, rf, ox, oy).takeIf { it.isUsable }
+                } else null
+            }
             out.add(
                 TextBlockObj(
                     originalText = obj.optString("o", ""),
@@ -132,7 +232,11 @@ object TranslationCacheCodec {
                     layoutBox = layout,
                     translationSucceeded = obj.optInt("ok", 1) == 1,
                     coordinateImageWidth = obj.optInt("cw", 0),
-                    coordinateImageHeight = obj.optInt("ch", 0)
+                    coordinateImageHeight = obj.optInt("ch", 0),
+                    contourProfile = contourProfile,
+                    sampledTextColor = if (obj.has("stc")) obj.optInt("stc") else null,
+                    sampledOutlineColor = if (obj.has("soc")) obj.optInt("soc") else null,
+                    isLeftAligned = obj.optInt("la", 0) == 1
                 )
             )
         }

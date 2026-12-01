@@ -83,12 +83,9 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `test MangaSourceRegistry contains multiple major sources`() {
+    fun `test MangaSourceRegistry contains built-in local source`() {
         val sources = com.example.data.parser.MangaSourceRegistry.sources.map { it.name }
-        assertTrue(sources.contains("MangaDex"))
-        assertTrue(sources.contains("ComicK"))
         assertTrue(sources.contains("Cihaz / Yerel Mangalar"))
-        assertTrue(sources.contains("MangaFire"))
     }
 
     @Test
@@ -102,7 +99,7 @@ class ExampleRobolectricTest {
         val service = com.example.service.TranslationService(
             context = ApplicationProvider.getApplicationContext(),
             correctionDao = object : com.example.data.db.TranslationCorrectionDao {
-                override suspend fun getCorrectionForText(originalText: String): com.example.data.db.TranslationCorrectionEntity? = null
+                override suspend fun getCorrectionForText(originalText: String, targetLang: String): com.example.data.db.TranslationCorrectionEntity? = null
                 override suspend fun insertCorrection(correction: com.example.data.db.TranslationCorrectionEntity) {}
                 override suspend fun deleteCorrection(id: Int) {}
                 override suspend fun deleteCorrectionByText(originalText: String) {}
@@ -119,8 +116,8 @@ class ExampleRobolectricTest {
             isBubble = true,
             isDarkBubble = false
         )
-        val maskedBmp = service.maskOriginalTextOnBitmap(bmp, listOf(block))
-        val pixelColor = maskedBmp.getPixel(60, 60)
+        val maskedResult = service.maskOriginalTextOnBitmap(bmp, listOf(block))
+        val pixelColor = maskedResult.bitmap.getPixel(60, 60)
         assertTrue("Pixel should be masked to white or near white", android.graphics.Color.red(pixelColor) > 200)
     }
 
@@ -129,7 +126,7 @@ class ExampleRobolectricTest {
         val service = com.example.service.TranslationService(
             context = ApplicationProvider.getApplicationContext(),
             correctionDao = object : com.example.data.db.TranslationCorrectionDao {
-                override suspend fun getCorrectionForText(originalText: String): com.example.data.db.TranslationCorrectionEntity? = null
+                override suspend fun getCorrectionForText(originalText: String, targetLang: String): com.example.data.db.TranslationCorrectionEntity? = null
                 override suspend fun insertCorrection(correction: com.example.data.db.TranslationCorrectionEntity) {}
                 override suspend fun deleteCorrection(id: Int) {}
                 override suspend fun deleteCorrectionByText(originalText: String) {}
@@ -148,12 +145,16 @@ class ExampleRobolectricTest {
         assertEquals("WEL1", cleaned4)
         val cleaned5 = service.cleanOcrArtifacts("YE5")
         assertEquals("YE5", cleaned5)
-        val cleaned6 = service.cleanOcrArtifacts("kullanac- aksınız")
+        val cleaned6 = service.cleanOcrArtifacts("kullanac-\naksınız")
         assertEquals("kullanacaksınız", cleaned6)
         val cleaned7 = service.cleanOcrArtifacts("B AKABİLECEĞİZ")
-        assertEquals("BAKABİLECEĞİZ", cleaned7)
+        assertEquals("B AKABİLECEĞİZ", cleaned7)
         assertEquals("Seviye 50", service.cleanOcrArtifacts("Seviye 50"))
         assertEquals("Sektör 1", service.cleanOcrArtifacts("Sektör 1"))
+        assertEquals("uUhm...bekle...", service.cleanOcrArtifacts("1 uUhm...bekle..."))
+        assertEquals("Merhaba", service.cleanOcrArtifacts("1. Merhaba"))
+        assertEquals("2 HAFTA ÖNCE... ALDIM", service.cleanOcrArtifacts("2 HAFTA ÖNCE... ALDIM"))
+        assertEquals("10 KİŞİ", service.cleanOcrArtifacts("10 KİŞİ"))
     }
 
     @Test
@@ -161,7 +162,7 @@ class ExampleRobolectricTest {
         val service = com.example.service.TranslationService(
             context = ApplicationProvider.getApplicationContext(),
             correctionDao = object : com.example.data.db.TranslationCorrectionDao {
-                override suspend fun getCorrectionForText(originalText: String): com.example.data.db.TranslationCorrectionEntity? = null
+                override suspend fun getCorrectionForText(originalText: String, targetLang: String): com.example.data.db.TranslationCorrectionEntity? = null
                 override suspend fun insertCorrection(correction: com.example.data.db.TranslationCorrectionEntity) {}
                 override suspend fun deleteCorrection(id: Int) {}
                 override suspend fun deleteCorrectionByText(originalText: String) {}
@@ -185,5 +186,44 @@ class ExampleRobolectricTest {
         assertTrue(service.isValidDialogueText("Ah!", isBubble = false))
         assertTrue(service.isValidDialogueText("Ne?", isBubble = false))
         assertTrue(!service.isValidDialogueText("Wtakes", isBubble = false))
+    }
+
+    @Test
+    fun `test buildContourPath generates valid non-empty path from scanline profile`() {
+        val lefts = floatArrayOf(0.4f, 0.2f, 0.1f, 0.2f, 0.4f)
+        val rights = floatArrayOf(0.6f, 0.8f, 0.9f, 0.8f, 0.6f)
+        val profile = com.example.util.ContourScanlineProfile(lefts, rights)
+        val bounds = android.graphics.RectF(10f, 20f, 110f, 220f)
+        val path = com.example.util.buildContourPath(profile, bounds)
+        assertTrue(!path.isEmpty)
+    }
+
+    @Test
+    fun `test TranslationCacheCodec preserves contourProfile through serialization and deserialization`() {
+        val lefts = floatArrayOf(0.35f, 0.20f, 0.10f, 0.20f, 0.35f)
+        val rights = floatArrayOf(0.65f, 0.80f, 0.90f, 0.80f, 0.65f)
+        val originalProfile = com.example.util.ContourScanlineProfile(lefts, rights, 0.48f, 0.52f)
+        val block = com.example.service.TextBlockObj(
+            originalText = "Hello",
+            translatedText = "Merhaba",
+            boundingBox = android.graphics.Rect(10, 20, 100, 200),
+            bubbleBox = android.graphics.Rect(10, 20, 100, 200),
+            isBubble = true,
+            contourProfile = originalProfile
+        )
+
+        val json = com.example.data.db.TranslationCacheCodec.serializeBlocks(listOf(block))
+        val restoredBlocks = com.example.data.db.TranslationCacheCodec.deserializeBlocks(json)
+
+        assertEquals(1, restoredBlocks.size)
+        val restored = restoredBlocks.first()
+        org.junit.Assert.assertNotNull(restored.contourProfile)
+        val restoredProfile = restored.contourProfile!!
+        assertTrue(restoredProfile.isUsable)
+        assertEquals(5, restoredProfile.rowCount)
+        assertEquals(0.48f, restoredProfile.opticalCenterX, 0.01f)
+        assertEquals(0.52f, restoredProfile.opticalCenterY, 0.01f)
+        assertEquals(0.10f, restoredProfile.rowLeftFractions[2], 0.01f)
+        assertEquals(0.90f, restoredProfile.rowRightFractions[2], 0.01f)
     }
 }

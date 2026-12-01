@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.graphics.RectF
+import com.example.util.ContourScanlineProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -13,9 +14,11 @@ data class BubbleBox(
     val confidence: Float,
     val label: String = "text",
     var originalText: String = "",
-    var translatedText: String = ""
+    var translatedText: String = "",
+    val contourProfile: ContourScanlineProfile? = null
 ) {
     fun toPixelRect(bitmapWidth: Int, bitmapHeight: Int): Rect {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0) return Rect()
         val leftPx = (bounds.left * bitmapWidth).toInt().coerceIn(0, bitmapWidth - 1)
         val topPx = (bounds.top * bitmapHeight).toInt().coerceIn(0, bitmapHeight - 1)
         val rightPx = (bounds.right * bitmapWidth).toInt().coerceIn(leftPx + 1, bitmapWidth)
@@ -24,25 +27,43 @@ data class BubbleBox(
     }
 }
 
+data class BubbleDetectionOutput(
+    val bubbles: List<BubbleBox>,
+    val panels: List<RectF>
+)
+
 class BubbleDetector(context: Context) {
     val yoloDetector = YoloBubbleDetector(context)
 
     fun isAiModelReady(): Boolean = yoloDetector.isModelLoaded()
 
     fun getModelPath(): String = if (yoloDetector.isModelLoaded()) {
-        "RT-DETR-v2 Comic AI (detector.onnx) + ML Kit OCR"
+        "${yoloDetector.activeModelType.title} (${yoloDetector.activeModelType.subtitle}) + ML Kit OCR"
     } else {
-        "RT-DETR modeli hazır değil; OCR ve görüntü sezgiselleri kullanılabilir"
+        "Yapay zeka modeli hazır değil; OCR ve görüntü sezgiselleri kullanılabilir"
     }
 
     /**
-     * Sayfadaki konuşma balonu ve metin bölgelerini RT-DETR/ONNX ile saptar.
+     * Sayfadaki konuşma balonu ve metin bölgelerini seçili model ile saptar.
      */
     suspend fun detectBubbles(
         bitmap: Bitmap?,
         pageIndex: Int = 0,
         confidenceThreshold: Float = 0.25f
-    ): List<BubbleBox> = withContext(Dispatchers.Default) {
-        yoloDetector.detectSpeechBubbles(bitmap, confidenceThreshold)
+    ): List<BubbleBox> = detectBubblesWithPanels(bitmap, pageIndex, confidenceThreshold).bubbles
+
+    /**
+     * Sayfadaki konuşma balonları/metin bölgeleri ile okuma sırası için panel sınırlarını döndürür.
+     */
+    suspend fun detectBubblesWithPanels(
+        bitmap: Bitmap?,
+        pageIndex: Int = 0,
+        confidenceThreshold: Float = 0.25f
+    ): BubbleDetectionOutput = withContext(Dispatchers.Default) {
+        val result = yoloDetector.detectSpeechBubblesWithPanelsResult(bitmap, confidenceThreshold)
+        BubbleDetectionOutput(
+            bubbles = result.detections,
+            panels = result.panels
+        )
     }
 }

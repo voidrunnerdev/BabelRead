@@ -30,7 +30,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -60,9 +64,14 @@ import com.example.ui.theme.AppSizes
 import com.example.ui.theme.AppSpacing
 import com.example.util.BubbleBackgroundGeometry
 import com.example.util.BubbleLayoutGeometry
+import com.example.util.BubbleContourExtractor
 import com.example.util.BubbleTextLayoutEngine
+import com.example.util.ContourScanlineProfile
+import com.example.util.buildContourPath
 import com.example.util.OverlayBackgroundBounds
 import com.example.util.OverlayLayoutPolicy
+import com.example.util.PageFontHarmonizer
+import com.example.util.TurkishSyllabifier
 import com.example.util.StaticTextLayoutOptimizer
 import com.example.util.TextLayoutLocale
 import com.example.viewmodel.MangaViewModel
@@ -71,13 +80,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 @Composable
 private fun ReaderSheetSectionHeader(text: String) {
@@ -226,8 +238,9 @@ data class PlacedOverlayBox(
     val paddingVDp: Dp,
     val showOriginalFallback: Boolean = false,
     val fallbackSourceBounds: Rect? = null,
-    val forceTextToFitBox: Boolean = false,
-    val boldBoost: Boolean = false
+    val forceTextToFitBox: Boolean = true,
+    val boldBoost: Boolean = false,
+    val contourProfile: ContourScanlineProfile? = null
 )
 
 // Detector boxes are rectangles around rounded balloons. The largest
@@ -284,6 +297,7 @@ private fun separateNearbyBoxes(
         return rects[index].bottom - anchor.top
     }
 
+    repeat(2) {
     for (i in rects.indices) {
         if (!isBubble.getOrElse(i) { false }) continue
         for (j in i + 1 until rects.size) {
@@ -306,7 +320,40 @@ private fun separateNearbyBoxes(
             val overlapRatio = if (unionArea > 0L) interArea.toFloat() / unionArea else 1f
             val aContained = interArea >= aArea * 9L / 10L
             val bContained = interArea >= bArea * 9L / 10L
-            if (aContained || bContained || overlapRatio >= 0.5f) continue
+
+            val aCenterY = anchorRects.getOrNull(i)?.centerY() ?: a.centerY()
+            val bCenterY = anchorRects.getOrNull(j)?.centerY() ?: b.centerY()
+            val aCenterX = anchorRects.getOrNull(i)?.centerX() ?: a.centerX()
+            val bCenterX = anchorRects.getOrNull(j)?.centerX() ?: b.centerX()
+
+            if (aContained || bContained || overlapRatio >= 0.35f) {
+                // Ağır çakışma (aynı balonda iki metin): Metinlerin orijinal OCR merkezlerine göre
+                // dikey veya yatay olarak ayrıştırılması zorunludur. continue ile üst üste bırakılamaz.
+                val verticalDist = kotlin.math.abs(aCenterY - bCenterY)
+                val horizontalDist = kotlin.math.abs(aCenterX - bCenterX)
+                if (verticalDist >= horizontalDist * 0.7f) {
+                    val ti = if (aCenterY <= bCenterY) i else j
+                    val bi = if (ti == i) j else i
+                    val topBox = rects[ti]
+                    val bottomBox = rects[bi]
+                    val mid = interTop + interH / 2
+                    topBox.bottom = min(topBox.bottom, mid - margin).coerceAtLeast(topBox.top + 16)
+                    bottomBox.top = max(bottomBox.top, mid + margin).coerceAtMost(bottomBox.bottom - 16)
+                    boosted[ti] = true
+                    boosted[bi] = true
+                } else {
+                    val li = if (aCenterX <= bCenterX) i else j
+                    val ri = if (li == i) j else i
+                    val leftBox = rects[li]
+                    val rightBox = rects[ri]
+                    val mid = interLeft + interW / 2
+                    leftBox.right = min(leftBox.right, mid - margin).coerceAtLeast(leftBox.left + 16)
+                    rightBox.left = max(rightBox.left, mid + margin).coerceAtMost(rightBox.right - 16)
+                    boosted[li] = true
+                    boosted[ri] = true
+                }
+                continue
+            }
 
             if (interW <= interH) {
                 // Dikey bölme: soldaki kutunun sağ kenarı, sağdakinin sol kenarı
@@ -318,20 +365,20 @@ private fun separateNearbyBoxes(
                 val mid = interLeft + interW / 2
                 val newLeftRight = mid - margin
                 val newRightLeft = mid + margin
-                val minLeftWidth = max(
-                    max(28, (originalWidths[li] * 0.35f).toInt()),
-                    minWidthFromLeft(li)
-                )
-                val minRightWidth = max(
-                    max(28, (originalWidths[ri] * 0.35f).toInt()),
-                    minWidthFromRight(ri)
-                )
-                if (newLeftRight - leftBox.left >= minLeftWidth &&
-                    rightBox.right - newRightLeft >= minRightWidth
-                ) {
+                val minLeftWidth = (originalWidths[li] * 0.55f).toInt().coerceAtLeast(20)
+                val minRightWidth = (originalWidths[ri] * 0.55f).toInt().coerceAtLeast(20)
+                val canPullLeft = newLeftRight - leftBox.left >= minLeftWidth
+                val canPullRight = rightBox.right - newRightLeft >= minRightWidth
+                if (canPullLeft && canPullRight) {
                     leftBox.right = newLeftRight
                     rightBox.left = newRightLeft
                     boosted[li] = true
+                    boosted[ri] = true
+                } else if (canPullLeft && leftBox.width() > rightBox.width()) {
+                    leftBox.right = (rightBox.left - margin).coerceAtLeast(leftBox.left + minLeftWidth)
+                    boosted[li] = true
+                } else if (canPullRight && rightBox.width() > leftBox.width()) {
+                    rightBox.left = (leftBox.right + margin).coerceAtMost(rightBox.right - minRightWidth)
                     boosted[ri] = true
                 }
             } else {
@@ -344,24 +391,25 @@ private fun separateNearbyBoxes(
                 val mid = interTop + interH / 2
                 val newTopBottom = mid - margin
                 val newBottomTop = mid + margin
-                val minTopHeight = max(
-                    max(28, (originalHeights[ti] * 0.35f).toInt()),
-                    minHeightFromTop(ti)
-                )
-                val minBottomHeight = max(
-                    max(28, (originalHeights[bi] * 0.35f).toInt()),
-                    minHeightFromBottom(bi)
-                )
-                if (newTopBottom - topBox.top >= minTopHeight &&
-                    bottomBox.bottom - newBottomTop >= minBottomHeight
-                ) {
+                val minTopHeight = (originalHeights[ti] * 0.55f).toInt().coerceAtLeast(20)
+                val minBottomHeight = (originalHeights[bi] * 0.55f).toInt().coerceAtLeast(20)
+                val canPullTop = newTopBottom - topBox.top >= minTopHeight
+                val canPullBottom = bottomBox.bottom - newBottomTop >= minBottomHeight
+                if (canPullTop && canPullBottom) {
                     topBox.bottom = newTopBottom
                     bottomBox.top = newBottomTop
                     boosted[ti] = true
                     boosted[bi] = true
+                } else if (canPullTop && topBox.height() > bottomBox.height()) {
+                    topBox.bottom = (bottomBox.top - margin).coerceAtLeast(topBox.top + minTopHeight)
+                    boosted[ti] = true
+                } else if (canPullBottom && bottomBox.height() > topBox.height()) {
+                    bottomBox.top = (topBox.bottom + margin).coerceAtMost(bottomBox.bottom - minBottomHeight)
+                    boosted[bi] = true
                 }
             }
         }
+    }
     }
     return boosted
 }
@@ -375,8 +423,212 @@ private data class BoxGeometry(
     val padV: Dp
 )
 
-private fun contrastingTextColor(backgroundColor: Int): Color {
-    val alpha = android.graphics.Color.alpha(backgroundColor) / 255f
+internal fun resolveIsRectangularBox(
+    isBubble: Boolean,
+    bubbleBox: Rect,
+    targetBox: Rect,
+    contourProfile: ContourScanlineProfile?
+): Boolean {
+    if (!isBubble || bubbleBox.isEmpty) return true
+    val usableContour = contourProfile?.takeIf { it.isUsable }
+    if (usableContour != null) return usableContour.isRectangularLike
+    return false
+}
+
+internal fun resolveDrawIsRectangularBox(
+    isBubble: Boolean,
+    bubbleBox: Rect,
+    widthDp: Float,
+    heightDp: Float,
+    contourProfile: ContourScanlineProfile?
+): Boolean {
+    if (!isBubble || bubbleBox.isEmpty) return true
+    val usableContour = contourProfile?.takeIf { it.isUsable }
+    if (usableContour != null) return usableContour.isRectangularLike
+    return false
+}
+
+internal fun shouldDrawRectangularBorder(
+    isSubtitleMode: Boolean,
+    isRectangularBox: Boolean,
+    isBubble: Boolean
+): Boolean = !isSubtitleMode && isRectangularBox && isBubble
+
+internal fun shouldExpandMicroSliver(
+    widthDp: Float,
+    heightDp: Float,
+    isSliver: Boolean
+): Boolean {
+    if (!isSliver) return false
+    if (heightDp >= widthDp * 1.9f && widthDp >= 14f) return false
+    return widthDp < 14f
+}
+
+internal fun shouldDrawNaturalBubbleBorder(
+    isSubtitleMode: Boolean,
+    isBubble: Boolean,
+    hasRealMaskBitmap: Boolean,
+    isFallbackExpanded: Boolean,
+    bubbleStyle: String = "Doğal Balon"
+): Boolean {
+    if (isSubtitleMode || !isBubble) return false
+    if (bubbleStyle == "Doğal Balon") return false
+    if (hasRealMaskBitmap &&
+        !isFallbackExpanded &&
+        bubbleStyle != "Klasik Kutu" &&
+        bubbleStyle != "Koyu Zemin"
+    ) {
+        return false
+    }
+    return true
+}
+
+internal fun resolveShouldDrawFloatingHaloText(
+    isBubble: Boolean,
+    hasBackgroundColor: Boolean,
+    bubbleStyle: String
+): Boolean = !isBubble && !hasBackgroundColor && bubbleStyle != "Alt Yazı (Şeffaf)"
+
+internal fun resolveFloatingHaloStrokeColor(textColor: Color): Color =
+    if (textColor == Color.White) Color.Black.copy(alpha = 0.92f) else Color.White.copy(alpha = 0.96f)
+
+internal data class DrawBoxRectDp(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    val width: Float get() = (right - left).coerceAtLeast(1f)
+    val height: Float get() = (bottom - top).coerceAtLeast(1f)
+}
+
+internal fun resolveOverlayBackgroundBoundsDp(
+    isSubtitleMode: Boolean,
+    isOvalFallback: Boolean,
+    anchorLeftDp: Float,
+    anchorTopDp: Float,
+    anchorRightDp: Float,
+    anchorBottomDp: Float,
+    bubbleLeftDp: Float,
+    bubbleTopDp: Float,
+    bubbleRightDp: Float,
+    bubbleBottomDp: Float,
+    placedLeftDp: Float,
+    placedTopDp: Float,
+    placedRightDp: Float,
+    placedBottomDp: Float,
+    marginDp: Float = 2f
+): DrawBoxRectDp {
+    if (isSubtitleMode) {
+        return DrawBoxRectDp(
+            left = placedLeftDp,
+            top = placedTopDp,
+            right = maxOf(placedRightDp, placedLeftDp + 1f),
+            bottom = maxOf(placedBottomDp, placedTopDp + 1f)
+        )
+    }
+    var left = (minOf(bubbleLeftDp, anchorLeftDp, placedLeftDp) - marginDp).coerceAtLeast(0f)
+    var top = (minOf(bubbleTopDp, anchorTopDp, placedTopDp) - marginDp).coerceAtLeast(0f)
+    var right = maxOf(bubbleRightDp, anchorRightDp, placedRightDp) + marginDp
+    var bottom = maxOf(bubbleBottomDp, anchorBottomDp, placedBottomDp) + marginDp
+
+    if (isOvalFallback && right > left && bottom > top) {
+        // An ellipse inscribed in a bounding box cuts ~29% of corners. Expand symmetrically
+        // around the center when needed so all 4 corners of anchorBox (plus 1dp ink margin)
+        // stay covered by the opaque oval background and never leak source corner glyphs.
+        val cx = (left + right) * 0.5f
+        val cy = (top + bottom) * 0.5f
+        val rx = ((right - left) * 0.5f).coerceAtLeast(1f)
+        val ry = ((bottom - top) * 0.5f).coerceAtLeast(1f)
+        val coverMargin = 1f
+        val dxMax = maxOf(
+            abs((anchorLeftDp - coverMargin) - cx),
+            abs((anchorRightDp + coverMargin) - cx)
+        )
+        val dyMax = maxOf(
+            abs((anchorTopDp - coverMargin) - cy),
+            abs((anchorBottomDp + coverMargin) - cy)
+        )
+        val u = dxMax / rx
+        val v = dyMax / ry
+        val normSq = u * u + v * v
+        if (normSq > 1.0f) {
+            val expandScale = (sqrt(normSq) * 1.02f).coerceAtMost(1.06f)
+            val newRx = rx * expandScale
+            val newRy = ry * expandScale
+            left = (cx - newRx).coerceAtLeast(0f)
+            top = (cy - newRy).coerceAtLeast(0f)
+            right = maxOf(cx + newRx, anchorRightDp + coverMargin + 1f)
+            bottom = maxOf(cy + newRy, anchorBottomDp + coverMargin + 1f)
+        }
+    }
+
+    return DrawBoxRectDp(
+        left = left,
+        top = top,
+        right = maxOf(right, left + 1f),
+        bottom = maxOf(bottom, top + 1f)
+    )
+}
+
+internal fun computeBubblePaddingDp(
+    widthDp: Float,
+    heightDp: Float,
+    isRectangularBox: Boolean
+): Pair<Float, Float> {
+    if (isRectangularBox) {
+        val pH = minOf(widthDp * 0.25f, maxOf(3.5f, minOf(widthDp * 0.06f, 6f))).coerceAtLeast(0f)
+        val pV = minOf(heightDp * 0.25f, maxOf(3.5f, minOf(heightDp * 0.06f, 6f))).coerceAtLeast(0f)
+        return pH to pV
+    }
+    val baseH = minOf(widthDp * 0.045f, 5f).coerceAtLeast(0f)
+    val isNarrowVertical = widthDp > 0f && heightDp > 0f &&
+        (heightDp > widthDp * 1.35f || widthDp < 64f)
+    val pH = if (isNarrowVertical) {
+        minOf(widthDp * 0.14f, maxOf(baseH, 4.0f, minOf(widthDp * 0.075f, 5.5f))).coerceAtLeast(0f)
+    } else {
+        baseH
+    }
+    val pV = minOf(heightDp * 0.045f, 5f).coerceAtLeast(0f)
+    return pH to pV
+}
+
+internal data class CanvasTextTransform(
+    val scale: Float,
+    val translateX: Float,
+    val translateY: Float
+)
+
+internal fun computeCanvasTextTransform(
+    canvasWidthPx: Float,
+    canvasHeightPx: Float,
+    layoutWidthPx: Float,
+    layoutHeightPx: Float,
+    maxLineWidthPx: Float
+): CanvasTextTransform {
+    if (canvasWidthPx <= 0f || canvasHeightPx <= 0f ||
+        layoutWidthPx <= 0f || layoutHeightPx <= 0f
+    ) {
+        return CanvasTextTransform(scale = 1f, translateX = 0f, translateY = 0f)
+    }
+    val effectiveWidth = maxOf(layoutWidthPx, maxLineWidthPx).coerceAtLeast(1f)
+    val safeHeight = layoutHeightPx.coerceAtLeast(1f)
+    val drawScale = minOf(
+        1f,
+        canvasWidthPx / effectiveWidth,
+        canvasHeightPx / safeHeight
+    )
+    val drawnBoxWidth = layoutWidthPx * drawScale
+    val drawnHeight = layoutHeightPx * drawScale
+    return CanvasTextTransform(
+        scale = drawScale,
+        translateX = (canvasWidthPx - drawnBoxWidth) / 2f,
+        translateY = (canvasHeightPx - drawnHeight) / 2f
+    )
+}
+
+private fun contrastingTextColor(backgroundColor: Int, effectiveAlpha: Float = 1f): Color {
+    val alpha = effectiveAlpha.coerceIn(0f, 1f)
     fun linearChannel(channel: Int): Float {
         val srgb = (channel * alpha + 255f * (1f - alpha)) / 255f
         return if (srgb <= 0.04045f) srgb / 12.92f
@@ -387,6 +639,49 @@ private fun contrastingTextColor(backgroundColor: Int): Color {
         0.7152f * linearChannel(android.graphics.Color.green(backgroundColor)) +
         0.0722f * linearChannel(android.graphics.Color.blue(backgroundColor))
     return if (luminance >= 0.179f) Color.Black else Color.White
+}
+
+private fun remapContourToSubBounds(
+    profile: ContourScanlineProfile?,
+    origBounds: Rect,
+    subBounds: Rect
+): ContourScanlineProfile? {
+    if (profile == null || !profile.isUsable) return null
+    val origW = origBounds.width().toFloat()
+    val origH = origBounds.height().toFloat()
+    val subW = subBounds.width().toFloat()
+    val subH = subBounds.height().toFloat()
+    if (origW <= 0f || origH <= 0f || subW <= 0f || subH <= 0f || profile.rowCount <= 0) return null
+    val outRows = profile.rowCount.coerceAtLeast(16)
+    val lefts = FloatArray(outRows)
+    val rights = FloatArray(outRows)
+    var validCount = 0
+    var sumX = 0f
+    var sumY = 0f
+    for (r in 0 until outRows) {
+        val subFrac = (r + 0.5f) / outRows.toFloat()
+        val y = subBounds.top + subFrac * subH
+        val origFrac = ((y - origBounds.top) / origH).coerceIn(0f, 0.9999f)
+        val srcRow = (origFrac * profile.rowCount).toInt().coerceIn(0, profile.rowCount - 1)
+        val absL = origBounds.left + profile.rowLeftFractions[srcRow] * origW
+        val absR = origBounds.left + profile.rowRightFractions[srcRow] * origW
+        val l = ((absL - subBounds.left) / subW).coerceIn(0f, 1f)
+        val rFrac = ((absR - subBounds.left) / subW).coerceIn(0f, 1f)
+        lefts[r] = l
+        rights[r] = rFrac
+        if (rFrac > l) {
+            validCount++
+            sumX += (l + rFrac) * 0.5f
+            sumY += subFrac
+        }
+    }
+    if (validCount < 2) return null
+    return ContourScanlineProfile(
+        rowLeftFractions = lefts,
+        rowRightFractions = rights,
+        opticalCenterX = (sumX / validCount).coerceIn(0.15f, 0.85f),
+        opticalCenterY = (sumY / validCount).coerceIn(0.15f, 0.85f)
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -1298,7 +1593,11 @@ fun ReaderPageContainer(
     var bitmapLoadFailed by remember(chapterId, pageIndex) { mutableStateOf(false) }
     var bitmapLoadAttempt by remember(chapterId, pageIndex) { mutableIntStateOf(0) }
     val rawBitmapIsRecycled = rawBitmap?.isRecycled == true
-    val maskedPagesMap by viewModel.maskedPagesMap.collectAsState()
+    val maskedBmpForPage by remember(pageIndex) {
+        viewModel.maskedPagesMap
+            .map { it[pageIndex] }
+            .distinctUntilChanged()
+    }.collectAsState(initial = null)
     val readerPageRetryTick by viewModel.readerPageRetryTick.collectAsState()
 
     LaunchedEffect(chapterId, pageIndex, pageQuality, rawBitmapIsRecycled, bitmapLoadAttempt, readerPageRetryTick) {
@@ -1336,24 +1635,37 @@ fun ReaderPageContainer(
                 val containerWidth = constraints.maxWidth
                 val density = LocalDensity.current
 
-                val maskedBmp = maskedPagesMap[pageIndex]
+                val maskedBmp = maskedBmpForPage
                 val validMasked = if (translationActive && maskedBmp != null && !maskedBmp.isRecycled) {
                     maskedBmp
                 } else null
+                LaunchedEffect(chapterId, pageIndex, translationActive, translatedBlocks.isNotEmpty(), validMasked == null) {
+                    if (translationActive && translatedBlocks.isNotEmpty() && validMasked == null) {
+                        viewModel.ensureMaskedPageLoaded(pageIndex)
+                    }
+                }
                 val displayBitmap = when {
                     validMasked != null -> validMasked
                     !bmp.isRecycled -> bmp
                     else -> null
                 }
 
-                val measureTypeface = remember(ctx) {
+                val comicTypeface = remember(ctx) {
                     try {
-                        val base = androidx.core.content.res.ResourcesCompat.getFont(
+                        androidx.core.content.res.ResourcesCompat.getFont(
+                            ctx, com.example.R.font.balsamiq_sans_bold
+                        ) ?: androidx.core.content.res.ResourcesCompat.getFont(
                             ctx, com.example.R.font.comic_neue
-                        ) ?: Typeface.DEFAULT
-                        Typeface.create(base, Typeface.BOLD)
+                        ) ?: Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                     } catch (_: Exception) {
                         Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    }
+                }
+                val condensedTypeface = remember {
+                    try {
+                        Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                    } catch (_: Exception) {
+                        Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                     }
                 }
 
@@ -1377,8 +1689,11 @@ fun ReaderPageContainer(
                 val coordinateScaleY = bitmapScaleY * widthScale
 
                 if (displayBitmap != null && !displayBitmap.isRecycled) {
+                    val pageImageBitmap = remember(displayBitmap) {
+                        displayBitmap.asImageBitmap().apply { prepareToDraw() }
+                    }
                     Image(
-                        bitmap = displayBitmap.asImageBitmap(),
+                        bitmap = pageImageBitmap,
                         contentDescription = "Sayfa ${pageIndex + 1}",
                         contentScale = ContentScale.FillWidth,
                         modifier = Modifier.fillMaxWidth()
@@ -1401,7 +1716,10 @@ fun ReaderPageContainer(
                         bubbleStyle,
                         pageOriginalWidth,
                         pageOriginalHeight,
-                        measureTypeface,
+                        comicTypeface,
+                        condensedTypeface,
+                        renderedBitmap,
+                        validMasked,
                         targetLanguage,
                         textLayoutLocale
                     ) {
@@ -1417,9 +1735,14 @@ fun ReaderPageContainer(
                             pageOriginalHeight.toInt().coerceAtLeast(1)
                         )
                         val preparedBoxes = translatedBlocks.map { block ->
-                            if (!block.isBubble) {
-                                Rect(block.boundingBox)
-                            } else {
+                            val bubbleW = if (!block.bubbleBox.isEmpty) block.bubbleBox.width() else 0
+                            val safeBubble = BubbleLayoutGeometry.reliableBubbleBounds(block.bubbleBox, block.boundingBox, pageBounds)
+                            val availableBubbleWidth = when {
+                                safeBubble != null && safeBubble.width() > 0 -> (safeBubble.width() * 0.92f).toInt()
+                                bubbleW > 0 -> (bubbleW * 0.92f).toInt()
+                                else -> 0
+                            }
+                            val baseBox = if (block.isBubble) {
                                 // Never clip or recenter a fallback layout against the
                                 // bubble here: it can be the OCR anchor itself and would
                                 // be silently shrunk. Only page bounds may clip it.
@@ -1429,25 +1752,127 @@ fun ReaderPageContainer(
                                     anchor = Rect(block.boundingBox),
                                     pageBounds = pageBounds
                                 )
+                            } else {
+                                if (!block.bubbleBox.isEmpty && block.bubbleBox.width() > block.boundingBox.width()) {
+                                    Rect(block.bubbleBox)
+                                } else {
+                                    Rect(block.boundingBox)
+                                }
+                            }
+                            val currentAspect = if (baseBox.height() > 0) baseBox.width().toFloat() / baseBox.height().toFloat() else 1f
+                            if (baseBox.height() > 0 && (currentAspect < 0.85f || (availableBubbleWidth > baseBox.width() * 1.15f))) {
+                                val rawTargetW = when {
+                                    availableBubbleWidth > 0 -> maxOf(baseBox.width(), availableBubbleWidth)
+                                    else -> maxOf(baseBox.width(), (baseBox.height() * 0.70f).toInt())
+                                }
+                                val pageW = pageOriginalWidth.toInt().coerceAtLeast(1)
+                                val maxWidthCap = if (availableBubbleWidth > 0) {
+                                    availableBubbleWidth
+                                } else {
+                                    minOf(maxOf((baseBox.width() * 3.5f).toInt(), 260), (pageW * 0.50f).toInt())
+                                }
+                                val targetW = minOf(rawTargetW, maxWidthCap).coerceAtLeast(baseBox.width())
+                                val bubbleL = if (!block.bubbleBox.isEmpty) block.bubbleBox.left else 0
+                                val bubbleR = if (!block.bubbleBox.isEmpty) block.bubbleBox.right else pageW
+                                val bW = (bubbleR - bubbleL).coerceAtLeast(baseBox.width())
+                                val newLeft = if (targetW <= bW) {
+                                    (baseBox.centerX() - targetW / 2).coerceIn(bubbleL, (bubbleR - targetW).coerceAtLeast(bubbleL))
+                                } else {
+                                    val centered = (bubbleL + bubbleR - targetW) / 2
+                                    centered.coerceIn(0, (pageW - targetW).coerceAtLeast(0))
+                                }
+                                Rect(newLeft, baseBox.top, newLeft + targetW, baseBox.bottom)
+                            } else {
+                                baseBox
                             }
                         }
+                        val isBubbleList = translatedBlocks.map { it.isBubble }
+                        val anchorList = translatedBlocks.map { Rect(it.boundingBox) }
                         val boldBoostFlags = separateNearbyBoxes(
                             preparedBoxes,
-                            translatedBlocks.map { it.isBubble },
-                            translatedBlocks.map { Rect(it.boundingBox) }
+                            isBubbleList,
+                            anchorList
                         )
-                        val placements = translatedBlocks.withIndex().mapNotNull { (blockIndex, block) ->
+                        // Also separate raw bubbleBounds so touching/overlapping speech bubbles
+                        // never lay out text or opaque fills on top of a neighbor bubble.
+                        val separatedBubbleBounds = translatedBlocks.map { block ->
+                            val raw = BubbleLayoutGeometry.reliableBubbleBounds(
+                                bubble = block.bubbleBox,
+                                anchor = block.boundingBox,
+                                pageBounds = pageBounds,
+                                requireDistinctBubble = false
+                            ) ?: if (!block.bubbleBox.isEmpty) Rect(block.bubbleBox) else Rect(block.boundingBox)
+                            Rect(raw)
+                        }
+                        separateNearbyBoxes(
+                            separatedBubbleBounds,
+                            isBubbleList,
+                            anchorList
+                        )
+                        val contourCache = HashMap<Int, ContourScanlineProfile?>()
+                        fun layoutBlock(
+                            blockIndex: Int,
+                            block: TextBlockObj,
+                            harmonizedMaxSpCap: Float? = null
+                        ): PlacedOverlayBox? {
                             val targetBox = preparedBoxes[blockIndex]
                             val boldBoost = boldBoostFlags[blockIndex]
                             val cleanText = block.translatedText.trim()
-                            val isSub = bubbleStyle == "Alt Yazı (Şeffaf)" || !block.isBubble
+                            val isSub = bubbleStyle == "Alt Yazı (Şeffaf)"
+                            val rawBubbleBounds = if (isSub) null else {
+                                BubbleLayoutGeometry.reliableBubbleBounds(
+                                    bubble = block.bubbleBox,
+                                    anchor = block.boundingBox,
+                                    pageBounds = pageBounds,
+                                    requireDistinctBubble = false
+                                ) ?: if (!block.bubbleBox.isEmpty) Rect(block.bubbleBox) else null
+                            }
+                            val sepBounds = separatedBubbleBounds[blockIndex]
+                            val bubbleBounds = if (isSub || rawBubbleBounds == null) null else {
+                                if (!sepBounds.isEmpty) Rect(sepBounds) else rawBubbleBounds
+                            }
+                            val wasBubbleTrimmed = rawBubbleBounds != null && bubbleBounds != null &&
+                                (bubbleBounds.left > rawBubbleBounds.left + 2 ||
+                                    bubbleBounds.right < rawBubbleBounds.right - 2 ||
+                                    bubbleBounds.top > rawBubbleBounds.top + 2 ||
+                                    bubbleBounds.bottom < rawBubbleBounds.bottom - 2)
+                            val contourProfile = if (isSub) {
+                                null
+                            } else {
+                                val yoloContour = block.contourProfile?.takeIf { it.isUsable }
+                                val remappedYolo = if (yoloContour != null && wasBubbleTrimmed && rawBubbleBounds != null && bubbleBounds != null) {
+                                    remapContourToSubBounds(yoloContour, rawBubbleBounds, bubbleBounds)?.takeIf { it.isUsable }
+                                } else {
+                                    yoloContour
+                                }
+                                remappedYolo ?: if (validMasked != null && bubbleBounds != null) {
+                                    contourCache.getOrPut(blockIndex) {
+                                        BubbleContourExtractor.extractFromBitmap(
+                                            bitmap = validMasked,
+                                            bubbleBox = bubbleBounds,
+                                            anchorBox = block.boundingBox,
+                                            pageOriginalWidth = pageOriginalWidth,
+                                            pageOriginalHeight = pageOriginalHeight,
+                                            isDarkBubble = block.isDarkBubble
+                                        )
+                                    }?.takeIf { it.isUsable }
+                                } else {
+                                    null
+                                }
+                            }
+                            val isRectangularBox = resolveIsRectangularBox(
+                                isBubble = block.isBubble,
+                                bubbleBox = block.bubbleBox,
+                                targetBox = targetBox,
+                                contourProfile = contourProfile
+                            )
 
                             fun geometryFor(box: Rect): BoxGeometry {
                                 val rawLeftDp = with(density) { (box.left * coordinateScaleX).toDp() }
                                 val rawTopDp = with(density) { (box.top * coordinateScaleY).toDp() }
                                 val rawWidthDp = with(density) { (box.width() * coordinateScaleX).toDp() }
                                 val rawHeightDp = with(density) { (box.height() * coordinateScaleY).toDp() }
-                                return if (isSub) {
+                                return if (bubbleStyle == "Alt Yazı (Şeffaf)") {
                                     // Subtitle text uses a page-wide line area; source glyph width
                                     // should not force a long translation into a narrow box.
                                     val horizontalMargin = 16.dp
@@ -1469,16 +1894,20 @@ fun ReaderPageContainer(
                                     // it at the screen edge can expose the original glyphs underneath.
                                     val bubbleW = rawWidthDp.coerceAtLeast(1.dp)
                                     val bubbleH = rawHeightDp.coerceAtLeast(1.dp)
-                                    val pH = minOf(bubbleW * 0.045f, 5.dp)
-                                    val pV = minOf(bubbleH * 0.045f, 5.dp)
-                                    BoxGeometry(rawLeftDp, rawTopDp, bubbleW, bubbleH, pH, pV)
+                                    val (pHVal, pVVal) = computeBubblePaddingDp(
+                                        widthDp = bubbleW.value,
+                                        heightDp = bubbleH.value,
+                                        isRectangularBox = isRectangularBox
+                                    )
+                                    BoxGeometry(rawLeftDp, rawTopDp, bubbleW, bubbleH, pHVal.dp, pVVal.dp)
                                 }
                             }
 
                             fun expansionBubbleBounds(): Rect? {
                                 if (isSub) return null
+                                val candidateBubble = if (!sepBounds.isEmpty) sepBounds else block.bubbleBox
                                 return BubbleLayoutGeometry.reliableBubbleBounds(
-                                    bubble = block.bubbleBox,
+                                    bubble = candidateBubble,
                                     anchor = block.boundingBox,
                                     pageBounds = pageBounds
                                 )
@@ -1486,8 +1915,9 @@ fun ReaderPageContainer(
 
                             fun p1BubbleBounds(): Rect? {
                                 if (isSub) return null
+                                val candidateBubble = if (!sepBounds.isEmpty) sepBounds else block.bubbleBox
                                 return BubbleLayoutGeometry.reliableBubbleBounds(
-                                    bubble = block.bubbleBox,
+                                    bubble = candidateBubble,
                                     anchor = block.boundingBox,
                                     pageBounds = pageBounds,
                                     requireDistinctBubble = true
@@ -1496,14 +1926,20 @@ fun ReaderPageContainer(
 
                             fun maxSafeBubbleBounds(): Rect {
                                 val bubble = expansionBubbleBounds() ?: return Rect(targetBox)
-                                return bubbleTextSafeRect(bubble) ?: Rect(targetBox)
+                                return if (isRectangularBox) {
+                                    BubbleLayoutGeometry.safeRectangle(bubble) ?: Rect(targetBox)
+                                } else {
+                                    bubbleTextSafeRect(bubble) ?: Rect(targetBox)
+                                }
                             }
 
                             fun optimize(
                                 geo: BoxGeometry,
                                 minSp: Float = 8f,
                                 allowBrokenWords: Boolean = false,
-                                textOverride: String? = null
+                                textOverride: String? = null,
+                                textScaleX: Float = 1.0f,
+                                typefaceOverride: Typeface? = null
                             ): StaticTextLayoutOptimizer.OptimizedLayoutResult {
                                 val measuredText = textOverride ?: cleanText
                                 val textBounds = RectF(
@@ -1512,11 +1948,13 @@ fun ReaderPageContainer(
                                     (geo.widthDp - geo.padH * 2).value.coerceAtLeast(1f),
                                     (geo.heightDp - geo.padV * 2).value.coerceAtLeast(1f)
                                 )
+                                val rawMaxSp = (geo.heightDp.value * 0.55f).coerceIn(minSp, 32f)
+                                val effectiveMaxSp = harmonizedMaxSpCap?.let { minOf(rawMaxSp, it).coerceAtLeast(minSp) } ?: rawMaxSp
                                 return StaticTextLayoutOptimizer.optimizeLayout(
                                     text = measuredText,
                                     bounds = textBounds,
                                     minSp = minSp,
-                                    maxSp = (geo.heightDp.value * 0.55f).coerceIn(18f, 48f),
+                                    maxSp = effectiveMaxSp,
                                     density = density.density,
                                     spToPx = { fontSizeSp ->
                                         with(density) { fontSizeSp.sp.toPx() }
@@ -1526,17 +1964,31 @@ fun ReaderPageContainer(
                                         targetLanguage,
                                         measuredText
                                     ),
-                                    isOvalBubble = !isSub,
-                                    measureTypeface = measureTypeface,
-                                    allowBrokenWords = allowBrokenWords
+                                    isOvalBubble = !isSub && !isRectangularBox,
+                                    measureTypeface = typefaceOverride ?: if (isSub) condensedTypeface else comicTypeface,
+                                    allowBrokenWords = allowBrokenWords,
+                                    textScaleX = textScaleX,
+                                    alignLeft = block.isLeftAligned && !block.isBubble && !isSub
                                 )
                             }
 
                             fun optimizeBubbleEnvelope(
                                 bubbleGeo: BoxGeometry,
-                                minSp: Float = 8f
-                            ): StaticTextLayoutOptimizer.OptimizedLayoutResult? =
-                                BubbleTextLayoutEngine.optimizeLayout(
+                                minSp: Float = 8f,
+                                allowBrokenWords: Boolean = false,
+                                textScaleX: Float = 1.0f,
+                                contourProfile: ContourScanlineProfile? = null,
+                                typefaceOverride: Typeface? = null,
+                                isRectangular: Boolean = false
+                            ): StaticTextLayoutOptimizer.OptimizedLayoutResult? {
+                                val hasContour = contourProfile?.isUsable == true && !isRectangular
+                                // Avoid triple-insetting (padH + EDT margin + safeInset) on contour profiles,
+                                // which previously crushed narrow vertical bubbles into tiny 1-word columns.
+                                val effPadH = if (hasContour) minOf(bubbleGeo.padH.value, 2.5f) else bubbleGeo.padH.value
+                                val effPadV = if (hasContour) minOf(bubbleGeo.padV.value, 2.5f) else bubbleGeo.padV.value
+                                val rawMaxSp = (bubbleGeo.heightDp.value * 0.55f).coerceIn(minSp, 32f)
+                                val effectiveMaxSp = harmonizedMaxSpCap?.let { minOf(rawMaxSp, it).coerceAtLeast(minSp) } ?: rawMaxSp
+                                return BubbleTextLayoutEngine.optimizeLayout(
                                     text = cleanText,
                                     bubbleBounds = RectF(
                                         0f,
@@ -1544,49 +1996,37 @@ fun ReaderPageContainer(
                                         bubbleGeo.widthDp.value.coerceAtLeast(1f),
                                         bubbleGeo.heightDp.value.coerceAtLeast(1f)
                                     ),
-                                    horizontalPaddingDp = bubbleGeo.padH.value,
-                                    verticalPaddingDp = bubbleGeo.padV.value,
+                                    horizontalPaddingDp = effPadH,
+                                    verticalPaddingDp = effPadV,
                                     minSp = minSp,
-                                    maxSp = (bubbleGeo.heightDp.value * 0.55f)
-                                        .coerceIn(18f, 48f),
+                                    maxSp = effectiveMaxSp,
                                     density = density.density,
                                     spToPx = { fontSizeSp ->
                                         with(density) { fontSizeSp.sp.toPx() }
                                     },
                                     layoutLocale = textLayoutLocale,
                                     targetLanguage = targetLanguage,
-                                    measureTypeface = measureTypeface
+                                    measureTypeface = typefaceOverride ?: comicTypeface,
+                                    allowBrokenWords = allowBrokenWords,
+                                    textScaleX = textScaleX,
+                                    contourProfile = contourProfile,
+                                    isRectangular = isRectangular,
+                                    safeInsetRatio = if (hasContour) 0.015f else BubbleTextLayoutEngine.READER_SAFE_INSET_RATIO,
+                                    minSafeInsetPx = if (hasContour) 1.0f else BubbleTextLayoutEngine.READER_MIN_SAFE_INSET_PX,
+                                    maxSafeInsetPx = if (hasContour) 4.0f else BubbleTextLayoutEngine.READER_MAX_SAFE_INSET_PX,
+                                    alignLeft = block.isLeftAligned && !block.isBubble && !isSub
                                 )
-
-                            // Android'de Türkçe heceleme desenleri bulunmadığı için uzun
-                            // kelimeler tirelenemiyor ve yazı okunaksız boyutlara kadar
-                            // küçülüyordu. Son çare denemelerinde uzun kelimelere görünmez
-                            // bir kırılma noktası (ZWSP) ekleyip büyük boyutta sığdır.
-                            fun hyphenateForFit(source: String): String {
-                                val builder = StringBuilder(source.length + 8)
-                                var index = 0
-                                while (index < source.length) {
-                                    if (source[index].isLetter()) {
-                                        var end = index
-                                        while (end < source.length && source[end].isLetter()) end++
-                                        val length = end - index
-                                        if (length >= 8) {
-                                            val split = index +
-                                                (length * 0.55f).roundToInt().coerceIn(3, length - 3)
-                                            builder.append(source, index, split)
-                                            builder.append('\u200B')
-                                            builder.append(source, split, end)
-                                        } else {
-                                            builder.append(source, index, end)
-                                        }
-                                        index = end
-                                    } else {
-                                        builder.append(source[index])
-                                        index++
-                                    }
-                                }
-                                return builder.toString()
                             }
+
+                            // Android Türkçe heceleme sözlüğü içermediği için yalnızca
+                            // Türkçe metinlerde fonetik hece sınırlarına yumuşak tire (\u00AD)
+                            // ekler; diğer diller Android'in yerleşik tirelemesini kullanır.
+                            fun hyphenateForFit(source: String): String =
+                                if (textLayoutLocale.language.equals("tr", ignoreCase = true)) {
+                                    TurkishSyllabifier.insertSoftHyphens(source)
+                                } else {
+                                    source
+                                }
 
                             var geo = geometryFor(targetBox)
                             var opt: StaticTextLayoutOptimizer.OptimizedLayoutResult
@@ -1663,14 +2103,178 @@ fun ReaderPageContainer(
                                     }
                                 }
                             } else {
-                                val bubbleBounds = p1BubbleBounds()
                                 val bubbleGeo = bubbleBounds?.let { geometryFor(it) }
-                                val envelopeFit = bubbleGeo?.let { optimizeBubbleEnvelope(it) }
-                                if (bubbleGeo != null && envelopeFit != null) {
+                                val envelopeFit = bubbleGeo?.let { candidateGeo ->
+                                    fun tryEnvelope(
+                                        profile: ContourScanlineProfile?,
+                                        safeInsetRatio: Float = 0f,
+                                        minFloorSp: Float = 8.0f
+                                    ): StaticTextLayoutOptimizer.OptimizedLayoutResult? {
+                                        val effectiveGeo = if (safeInsetRatio > 0f) {
+                                            val extraPadH = candidateGeo.widthDp.value * safeInsetRatio
+                                            val extraPadV = candidateGeo.heightDp.value * safeInsetRatio
+                                            candidateGeo.copy(
+                                                padH = (candidateGeo.padH.value + extraPadH).dp,
+                                                padV = (candidateGeo.padV.value + extraPadV).dp
+                                            )
+                                        } else {
+                                            candidateGeo
+                                        }
+
+                                        if (minFloorSp >= 8.0f) {
+                                            // 1. Unified crisp manga lettering: standard scale, ZERO hyphens, down to 8.0sp floor.
+                                            optimizeBubbleEnvelope(
+                                                effectiveGeo,
+                                                minSp = 8.0f,
+                                                allowBrokenWords = false,
+                                                contourProfile = profile,
+                                                isRectangular = isRectangularBox
+                                            )?.takeIf { it.fitsInside && it.fontSizeSp >= 8.0f }?.let { return it }
+
+                                            // 2. Slight horizontal condensation (0.90x), still ZERO hyphens, down to 8.0sp.
+                                            optimizeBubbleEnvelope(
+                                                effectiveGeo,
+                                                minSp = 8.0f,
+                                                allowBrokenWords = false,
+                                                textScaleX = 0.90f,
+                                                contourProfile = profile,
+                                                isRectangular = isRectangularBox
+                                            )?.takeIf { it.fitsInside && it.fontSizeSp >= 8.0f }?.let { return it }
+
+                                            // 3. Tighter condensation (0.85x), still ZERO hyphens, ensuring intact words.
+                                            optimizeBubbleEnvelope(
+                                                effectiveGeo,
+                                                minSp = 8.0f,
+                                                allowBrokenWords = false,
+                                                textScaleX = 0.85f,
+                                                contourProfile = profile,
+                                                isRectangular = isRectangularBox
+                                            )?.takeIf { it.fitsInside && it.fontSizeSp >= 8.0f }?.let { return it }
+
+                                            // 3b. Whole words down to 7.0sp before hyphenating so normal dialogue stays clean.
+                                            optimizeBubbleEnvelope(
+                                                effectiveGeo,
+                                                minSp = 7.0f,
+                                                allowBrokenWords = false,
+                                                textScaleX = 0.85f,
+                                                contourProfile = profile,
+                                                isRectangular = isRectangularBox
+                                            )?.takeIf { it.fitsInside && it.fontSizeSp >= 7.0f }?.let { return it }
+
+                                            // 4. Only when whole words cannot fit cleanly: allow Turkish syllable hyphenation (0.90x).
+                                            optimizeBubbleEnvelope(
+                                                effectiveGeo,
+                                                minSp = 8.0f,
+                                                allowBrokenWords = true,
+                                                textScaleX = 0.90f,
+                                                contourProfile = profile,
+                                                isRectangular = isRectangularBox
+                                            )?.takeIf { it.fitsInside && it.fontSizeSp >= 8.0f }?.let { return it }
+
+                                            // 5. Dense extreme bubble: tighter scaleX (0.84x) with hyphenation, locked to readable 8.0sp floor.
+                                            return optimizeBubbleEnvelope(
+                                                effectiveGeo,
+                                                minSp = 8.0f,
+                                                allowBrokenWords = true,
+                                                textScaleX = 0.84f,
+                                                contourProfile = profile,
+                                                isRectangular = isRectangularBox
+                                            )?.takeIf { it.fitsInside && it.fontSizeSp >= 8.0f }
+                                        }
+
+                                        // Contour-preserving smaller floor (e.g. 6.0sp) before leaving contourProfile.
+                                        optimizeBubbleEnvelope(
+                                            effectiveGeo,
+                                            minSp = minFloorSp,
+                                            allowBrokenWords = false,
+                                            textScaleX = 0.85f,
+                                            contourProfile = profile,
+                                            isRectangular = isRectangularBox
+                                        )?.takeIf { it.fitsInside && it.fontSizeSp >= minFloorSp }?.let { return it }
+
+                                        optimizeBubbleEnvelope(
+                                            effectiveGeo,
+                                            minSp = minFloorSp,
+                                            allowBrokenWords = true,
+                                            textScaleX = 0.85f,
+                                            contourProfile = profile,
+                                            isRectangular = isRectangularBox
+                                        )?.takeIf { it.fitsInside && it.fontSizeSp >= minFloorSp }?.let { return it }
+
+                                        optimizeBubbleEnvelope(
+                                            effectiveGeo,
+                                            minSp = minFloorSp,
+                                            allowBrokenWords = true,
+                                            textScaleX = 0.80f,
+                                            contourProfile = profile,
+                                            isRectangular = isRectangularBox
+                                        )?.takeIf { it.fitsInside && it.fontSizeSp >= minFloorSp }?.let { return it }
+
+                                        return optimizeBubbleEnvelope(
+                                            effectiveGeo,
+                                            minSp = minFloorSp,
+                                            allowBrokenWords = true,
+                                            textScaleX = 0.80f,
+                                            contourProfile = profile,
+                                            typefaceOverride = condensedTypeface,
+                                            isRectangular = isRectangularBox
+                                        )?.takeIf { it.fitsInside && it.fontSizeSp >= minFloorSp }
+                                    }
+
+                                    if (contourProfile != null && !isRectangularBox) {
+                                        // 1. Try contour envelope at readable 8.0sp floor.
+                                        // 2. Stay inside contourProfile down to 6.0sp before trying ellipse fallback.
+                                        // 3. Only if contour 6.0sp is impossible, fall back to conservative 15% inset ellipse.
+                                        tryEnvelope(contourProfile, minFloorSp = 8.0f)
+                                            ?: tryEnvelope(contourProfile, minFloorSp = 6.0f)
+                                            ?: tryEnvelope(null, safeInsetRatio = 0.06f, minFloorSp = 8.0f)
+                                            ?: tryEnvelope(null, safeInsetRatio = 0.06f, minFloorSp = 6.0f)
+                                    } else {
+                                        tryEnvelope(contourProfile, minFloorSp = 8.0f)
+                                            ?: tryEnvelope(contourProfile, minFloorSp = OverlayLayoutPolicy.READABLE_MIN_SP)
+                                    }
+                                }
+                                if (bubbleGeo != null && envelopeFit != null && envelopeFit.fitsInside) {
                                     geo = bubbleGeo
                                     opt = envelopeFit
+                                } else if (bubbleGeo != null) {
+                                    val fallbackEnvelope = if (contourProfile != null && !isRectangularBox) {
+                                        optimizeBubbleEnvelope(
+                                            bubbleGeo,
+                                            minSp = 4.5f,
+                                            allowBrokenWords = true,
+                                            textScaleX = 0.78f,
+                                            contourProfile = contourProfile,
+                                            typefaceOverride = condensedTypeface,
+                                            isRectangular = false
+                                        )?.takeIf { it.fitsInside }
+                                    } else {
+                                        optimizeBubbleEnvelope(
+                                            bubbleGeo,
+                                            minSp = 6.0f,
+                                            allowBrokenWords = true,
+                                            textScaleX = 0.82f,
+                                            contourProfile = contourProfile,
+                                            isRectangular = isRectangularBox
+                                        )?.takeIf { it.fitsInside }
+                                    }
+                                    geo = bubbleGeo
+                                    opt = fallbackEnvelope ?: optimize(
+                                        bubbleGeo,
+                                        minSp = 5.0f,
+                                        allowBrokenWords = true,
+                                        textOverride = hyphenateForFit(cleanText),
+                                        textScaleX = 0.80f,
+                                        typefaceOverride = condensedTypeface
+                                    )
                                 } else {
-                                    opt = optimize(geo)
+                                    opt = optimize(
+                                        geo,
+                                        minSp = 8.0f,
+                                        allowBrokenWords = true,
+                                        textOverride = hyphenateForFit(cleanText),
+                                        textScaleX = 0.84f
+                                    )
                                 }
                             }
                             if (!opt.fitsInside) {
@@ -1700,20 +2304,38 @@ fun ReaderPageContainer(
                                             // Exact width can underestimate emergency-wrapped tokens;
                                             // bounded geometric growth gives the next measurement more
                                             // room without immediately filling the whole speech bubble.
+                                            val maxAllowedWidth = if (p1BubbleBounds() != null) {
+                                                safeBubble.width()
+                                            } else {
+                                                maxOf(
+                                                    safeBubble.width(),
+                                                    (pageOriginalWidth * 0.35f).toInt().coerceAtLeast((48f * density.density).toInt())
+                                                )
+                                            }
                                             val nextWidth = maxOf(
                                                 expanded.width(),
                                                 requiredWidthPx,
                                                 ceil(expanded.width() * 1.30f).toInt()
-                                            ).coerceAtMost(safeBubble.width())
+                                            ).coerceAtMost(maxAllowedWidth)
                                             val nextHeight = maxOf(
                                                 expanded.height(),
                                                 requiredHeightPx,
                                                 ceil(expanded.height() * 1.30f).toInt()
-                                            ).coerceAtMost(safeBubble.height())
-                                            val left = (anchorX - nextWidth / 2f).roundToInt()
-                                                .coerceIn(safeBubble.left, safeBubble.right - nextWidth)
-                                            val top = (anchorY - nextHeight / 2f).roundToInt()
-                                                .coerceIn(safeBubble.top, safeBubble.bottom - nextHeight)
+                                            ).coerceAtMost(maxOf(safeBubble.height(), (50f * density.density).toInt()))
+                                            val safeW = safeBubble.width()
+                                            val left = if (nextWidth <= safeW) {
+                                                (anchorX - nextWidth / 2f).roundToInt().coerceIn(safeBubble.left, (safeBubble.right - nextWidth).coerceAtLeast(safeBubble.left))
+                                            } else {
+                                                val centered = (safeBubble.left + safeBubble.right - nextWidth) / 2
+                                                centered.coerceIn(0, (pageOriginalWidth.toInt() - nextWidth).coerceAtLeast(0))
+                                            }
+                                            val safeH = safeBubble.height()
+                                            val top = if (nextHeight <= safeH) {
+                                                (anchorY - nextHeight / 2f).roundToInt().coerceIn(safeBubble.top, (safeBubble.bottom - nextHeight).coerceAtLeast(safeBubble.top))
+                                            } else {
+                                                val centered = (safeBubble.top + safeBubble.bottom - nextHeight) / 2
+                                                centered.coerceIn(0, (pageOriginalHeight.toInt() - nextHeight).coerceAtLeast(0))
+                                            }
                                             val next = Rect(left, top, left + nextWidth, top + nextHeight)
                                             if (next == expanded) break
                                             expanded = next
@@ -1744,14 +2366,35 @@ fun ReaderPageContainer(
                                 // already tried this ordering above; normal bubbles keep the
                                 // existing fallback chain.
                                 if (!opt.fitsInside && !isSub) {
+                                    val hyphenatedText = hyphenateForFit(cleanText)
                                     val brokenFit = optimize(
                                         geo,
-                                        minSp = 6f,
+                                        minSp = OverlayLayoutPolicy.READABLE_MIN_SP,
                                         allowBrokenWords = true,
-                                        textOverride = hyphenateForFit(cleanText)
+                                        textOverride = hyphenatedText
                                     )
-                                    if (brokenFit.fitsInside && brokenFit.fontSizeSp >= 8f) {
+                                    if (brokenFit.fitsInside && brokenFit.fontSizeSp >= OverlayLayoutPolicy.READABLE_MIN_SP) {
                                         opt = brokenFit
+                                    } else {
+                                        val condensedAttempts = listOf(
+                                            0.92f to (if (isSub) condensedTypeface else comicTypeface),
+                                            0.85f to (if (isSub) condensedTypeface else comicTypeface),
+                                            0.85f to condensedTypeface
+                                        )
+                                        for ((scaleX, face) in condensedAttempts) {
+                                            val condensedFit = optimize(
+                                                geo,
+                                                minSp = OverlayLayoutPolicy.READABLE_MIN_SP,
+                                                allowBrokenWords = true,
+                                                textOverride = hyphenatedText,
+                                                textScaleX = scaleX,
+                                                typefaceOverride = face
+                                            )
+                                            if (condensedFit.fitsInside && condensedFit.fontSizeSp >= OverlayLayoutPolicy.READABLE_MIN_SP) {
+                                                opt = condensedFit
+                                                break
+                                            }
+                                        }
                                     }
                                 }
                                 if (!opt.fitsInside) {
@@ -1776,25 +2419,40 @@ fun ReaderPageContainer(
                                             if (!intersect(pageBounds)) setEmpty()
                                         }
                                         if (!safeBubble.isEmpty) {
+                                            val hyphenatedLastResort = hyphenateForFit(cleanText)
                                             geo = geometryFor(safeBubble)
-                                            opt = optimize(geo, minSp = 6f)
-                                            val layoutWidth = opt.layoutWidthPx
-                                            val layoutHeight = opt.layoutHeightPx
-                                            val availableWidth =
-                                                (geo.widthDp - geo.padH * 2).value * density.density
-                                            val availableHeight =
-                                                (geo.heightDp - geo.padV * 2).value * density.density
-                                            val drawScale = if (layoutWidth > 0f && layoutHeight > 0f) {
-                                                minOf(
-                                                    1f,
-                                                    availableWidth / layoutWidth,
-                                                    availableHeight / layoutHeight
+                                            opt = optimize(
+                                                geo,
+                                                minSp = OverlayLayoutPolicy.READABLE_MIN_SP,
+                                                allowBrokenWords = true,
+                                                textOverride = hyphenatedLastResort,
+                                                textScaleX = 0.85f,
+                                                typefaceOverride = if (isSub) condensedTypeface else comicTypeface
+                                            )
+                                            // Strict BallonsTranslator boundary policy: NEVER expand beyond the original
+                                            // detected speech balloon. The balloon's drawn borders and surrounding artwork
+                                            // are strictly preserved.
+                                            if (!opt.fitsInside) {
+                                                val tighter = optimize(
+                                                    geo,
+                                                    minSp = OverlayLayoutPolicy.READABLE_MIN_SP,
+                                                    allowBrokenWords = true,
+                                                    textOverride = hyphenatedLastResort,
+                                                    textScaleX = 0.78f,
+                                                    typefaceOverride = condensedTypeface
                                                 )
-                                            } else {
-                                                0f
+                                                if (tighter.fitsInside || tighter.totalHeightPx < opt.totalHeightPx) {
+                                                    opt = tighter
+                                                }
                                             }
-                                            if (OverlayLayoutPolicy.canForceTextToFit(opt.fontSizeSp, drawScale)) {
-                                                return@mapNotNull PlacedOverlayBox(
+                                            val isSliver = OverlayLayoutPolicy.isPathologicalSliver(
+                                                widthDp = geo.widthDp.value,
+                                                heightDp = geo.heightDp.value,
+                                                lineCount = opt.lineCount,
+                                                textLength = cleanText.length
+                                            )
+                                            if (opt.hasRenderableLayout && !isSliver) {
+                                                return PlacedOverlayBox(
                                                     block = block,
                                                     leftDp = geo.leftDp,
                                                     topDp = geo.topDp,
@@ -1803,9 +2461,46 @@ fun ReaderPageContainer(
                                                     layoutResult = opt,
                                                     paddingHDp = geo.padH,
                                                     paddingVDp = geo.padV,
-                                                    forceTextToFitBox = true,
-                                                    boldBoost = boldBoost
+                                                    forceTextToFitBox = !opt.fitsInside,
+                                                    boldBoost = boldBoost,
+                                                    contourProfile = contourProfile
                                                 )
+                                            } else if (shouldExpandMicroSliver(
+                                                    widthDp = geo.widthDp.value,
+                                                    heightDp = geo.heightDp.value,
+                                                    isSliver = isSliver
+                                                )
+                                            ) {
+                                                val targetWidthDp = maxOf(geo.widthDp, 48.dp)
+                                                val shiftLeftDp = ((targetWidthDp - geo.widthDp) / 2f).coerceAtLeast(0.dp)
+                                                val recoveredLeftDp = (geo.leftDp - shiftLeftDp).coerceAtLeast(2.dp)
+                                                val recoveredGeo = geo.copy(
+                                                    leftDp = recoveredLeftDp,
+                                                    widthDp = targetWidthDp
+                                                )
+                                                val recoveredOpt = optimize(
+                                                    recoveredGeo,
+                                                    minSp = 7.0f,
+                                                    allowBrokenWords = false,
+                                                    textOverride = cleanText,
+                                                    typefaceOverride = if (isSub) condensedTypeface else comicTypeface
+                                                )
+                                                if (recoveredOpt.hasRenderableLayout) {
+                                                    val neededHeightDp = with(density) { recoveredOpt.totalHeightPx.toDp() } + geo.padV * 2f
+                                                    return PlacedOverlayBox(
+                                                        block = block,
+                                                        leftDp = recoveredGeo.leftDp,
+                                                        topDp = recoveredGeo.topDp,
+                                                        widthDp = recoveredGeo.widthDp,
+                                                        heightDp = maxOf(recoveredGeo.heightDp, neededHeightDp),
+                                                        layoutResult = recoveredOpt,
+                                                        paddingHDp = geo.padH,
+                                                        paddingVDp = geo.padV,
+                                                        forceTextToFitBox = true,
+                                                        boldBoost = boldBoost,
+                                                        contourProfile = contourProfile
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1827,19 +2522,23 @@ fun ReaderPageContainer(
                                         sourceBox.set(block.boundingBox)
                                         sourceBox.intersect(pageBounds)
                                     }
-                                    if (sourceBox.isEmpty) return@mapNotNull null
+                                    if (sourceBox.isEmpty) return null
                                     val fallbackGeo = geometryFor(sourceBox)
-                                    return@mapNotNull PlacedOverlayBox(
+                                    val shouldFallbackToOriginal = !block.translationSucceeded || block.translatedText.isBlank()
+                                    return PlacedOverlayBox(
                                         block = block,
                                         leftDp = fallbackGeo.leftDp,
                                         topDp = fallbackGeo.topDp,
                                         widthDp = fallbackGeo.widthDp,
                                         heightDp = fallbackGeo.heightDp,
                                         layoutResult = opt,
-                                        paddingHDp = 0.dp,
-                                        paddingVDp = 0.dp,
-                                        showOriginalFallback = true,
-                                        fallbackSourceBounds = Rect(sourceBox)
+                                        paddingHDp = fallbackGeo.padH,
+                                        paddingVDp = fallbackGeo.padV,
+                                        showOriginalFallback = shouldFallbackToOriginal,
+                                        fallbackSourceBounds = Rect(sourceBox),
+                                        forceTextToFitBox = !shouldFallbackToOriginal,
+                                        boldBoost = boldBoost,
+                                        contourProfile = contourProfile
                                     )
                                 }
                             }
@@ -1849,7 +2548,7 @@ fun ReaderPageContainer(
                             // the text can grow into the available space instead of staying
                             // tiny with empty space above and below.
                             if (!isSub && opt.bubbleTextLayout == null &&
-                                opt.fitsInside && opt.fontSizeSp < 10f
+                                opt.fitsInside && opt.fontSizeSp < 8.0f
                             ) {
                                 val brokenFit = optimize(
                                     geo,
@@ -1861,7 +2560,10 @@ fun ReaderPageContainer(
                                 }
                             }
 
-                            PlacedOverlayBox(
+                            val usedCompactContourPad = opt.bubbleTextLayout?.contourProfile != null && !isRectangularBox
+                            val finalPadH = if (usedCompactContourPad) minOf(geo.padH, 2.5.dp) else geo.padH
+                            val finalPadV = if (usedCompactContourPad) minOf(geo.padV, 2.5.dp) else geo.padV
+                            return PlacedOverlayBox(
                                 block = block,
                                 leftDp = geo.leftDp,
                                 topDp = geo.topDp,
@@ -1870,189 +2572,328 @@ fun ReaderPageContainer(
                                 // measured and fit-checked; do not grow downward after placement.
                                 heightDp = geo.heightDp,
                                 layoutResult = opt,
-                                paddingHDp = geo.padH,
-                                paddingVDp = geo.padV,
+                                paddingHDp = finalPadH,
+                                paddingVDp = finalPadV,
                                 // P1 line widths are measured with the exact paint used
                                 // for drawing; fake-bold would invalidate that fit.
-                                boldBoost = boldBoost && opt.bubbleTextLayout == null
+                                boldBoost = boldBoost && opt.bubbleTextLayout == null,
+                                forceTextToFitBox = true,
+                                contourProfile = contourProfile
                             )
+                        }
+
+                        // 1. Geçiş: Her balonun doğal en iyi yerleşimini hesapla.
+                        val firstPass = translatedBlocks.withIndex().mapNotNull { (idx, blk) ->
+                            layoutBlock(idx, blk)?.let { idx to it }
+                        }
+
+                        // 2. Geçiş (PageFontHarmonizer): Aynı sayfadaki komşu diyalog balonlarında
+                        // tek kelimelik/seyrek balonların 24sp'ye fırlayıp ritmi bozmasını engelle.
+                        val isSubtitleStyle = bubbleStyle == "Alt Yazı (Şeffaf)"
+                        val pageBaseSp = if (isSubtitleStyle) {
+                            null
+                        } else {
+                            PageFontHarmonizer.computePageBaselineSp(
+                                firstPass.map { (_, placed) ->
+                                    PageFontHarmonizer.BubbleSample(
+                                        fontSizeSp = placed.layoutResult.fontSizeSp,
+                                        text = placed.block.translatedText,
+                                        isNormalSpeechBubble = placed.block.isBubble && !placed.showOriginalFallback,
+                                        fitsInside = placed.layoutResult.fitsInside
+                                    )
+                                }
+                            )
+                        }
+                        val placements = if (pageBaseSp != null) {
+                            firstPass.map { (idx, placed) ->
+                                val cap = if (placed.block.isBubble && !placed.showOriginalFallback) {
+                                    PageFontHarmonizer.harmonizedCapSp(
+                                        currentSp = placed.layoutResult.fontSizeSp,
+                                        text = placed.block.translatedText,
+                                        pageBaseSp = pageBaseSp
+                                    )
+                                } else {
+                                    null
+                                }
+                                if (cap != null) {
+                                    layoutBlock(idx, placed.block, harmonizedMaxSpCap = cap)
+                                        ?.takeIf { it.layoutResult.fitsInside }
+                                        ?: placed
+                                } else {
+                                    placed
+                                }
+                            }
+                        } else {
+                            firstPass.map { it.second }
                         }
                         placements
                         }
                     }
-                    LaunchedEffect(placedOverlays) {
-                        debugPlacedOverlays = placedOverlays
+                    if (isDebugMode) {
+                        LaunchedEffect(placedOverlays) {
+                            debugPlacedOverlays = placedOverlays
+                        }
                     }
 
                     // Katman 1: balon/alt yazı zeminleri. Tüm zeminler bütün
                     // metinlerden ÖNCE çizilir; böylece hiçbir zemin komşu
                     // bir metni örtemez ve zeminlerin kırpılmasına gerek kalmaz.
-                    val peekHiddenStates = remember { mutableStateMapOf<String, Boolean>() }
+                    val peekHiddenStates = remember(chapterId, pageIndex) { mutableStateMapOf<String, Boolean>() }
+                    fun canRenderOverlayBox(placed: PlacedOverlayBox): Boolean {
+                        val block = placed.block
+                        if (placed.showOriginalFallback) return false
+                        if (!block.translationSucceeded || block.translatedText.isBlank()) return false
+                        if (!placed.layoutResult.hasRenderableLayout) return false
+                        if (placed.layoutResult.layoutWidthPx <= 0f || placed.layoutResult.layoutHeightPx <= 0f) return false
+                        return true
+                    }
                     placedOverlays.forEach { placed ->
                         val block = placed.block
                         val overlayKey = "$pageIndex:${block.boundingBox}:${block.originalText}:${placed.showOriginalFallback}"
-                        if (placed.showOriginalFallback || peekHiddenStates[overlayKey] == true ||
-                            !block.translationSucceeded ||
-                            !OverlayLayoutPolicy.shouldDrawBackground(
-                                hasText = block.translatedText.isNotBlank(),
-                                hasLayout = placed.layoutResult.hasRenderableLayout,
-                                fitsInside = placed.layoutResult.fitsInside,
-                                forceTextToFitBox = placed.forceTextToFitBox
-                            )
-                        ) {
+                        if (placed.showOriginalFallback || peekHiddenStates[overlayKey] == true || !canRenderOverlayBox(placed)) {
                             return@forEach
                         }
-                        val isSubtitleMode = bubbleStyle == "Alt Yazı (Şeffaf)" || !block.isBubble
+                        val isSubtitleMode = bubbleStyle == "Alt Yazı (Şeffaf)"
+                        val isFloatingHaloText = resolveShouldDrawFloatingHaloText(
+                            isBubble = block.isBubble,
+                            hasBackgroundColor = block.backgroundColor != null && !(validMasked != null && bubbleStyle == "Doğal Balon"),
+                            bubbleStyle = bubbleStyle
+                        )
+                        val contour = (placed.layoutResult.bubbleTextLayout?.contourProfile
+                            ?: placed.contourProfile)?.takeIf { it.isUsable }
+                        val isRectangularBox = resolveDrawIsRectangularBox(
+                            isBubble = block.isBubble,
+                            bubbleBox = block.bubbleBox,
+                            widthDp = placed.widthDp.value,
+                            heightDp = placed.heightDp.value,
+                            contourProfile = contour
+                        )
 
+                        val resolvedBgColor = block.backgroundColor?.let { rawBg ->
+                            val r = android.graphics.Color.red(rawBg)
+                            val g = android.graphics.Color.green(rawBg)
+                            val b = android.graphics.Color.blue(rawBg)
+                            val lum = r * 0.299f + g * 0.587f + b * 0.114f
+                            val chroma = max(r, max(g, b)) - min(r, min(g, b))
+                            if (!block.isDarkBubble && lum > 236f && chroma <= 10) Color.White else Color(rawBg)
+                        }
                         val boxBackground = when {
-                            !block.isBubble -> Color.Black.copy(alpha = 0.65f)
-                            isSubtitleMode -> Color.Black.copy(alpha = 0.75f)
+                            isSubtitleMode -> Color.Black.copy(alpha = 0.85f)
                             bubbleStyle == "Koyu Zemin" -> Color(0xFF111111).copy(alpha = userAlpha)
-                            block.backgroundColor != null -> Color(block.backgroundColor).copy(alpha = userAlpha)
+                            resolvedBgColor != null -> resolvedBgColor.copy(alpha = userAlpha)
                             block.isDarkBubble -> Color(0xFF111111).copy(alpha = userAlpha)
                             else -> Color.White.copy(alpha = userAlpha)
                         }
 
-                        // Metin kutusu, çakışan kutuları ayrıştırmak için
-                        // küçültülmüş olsa bile zemin kaynak metin alanının
-                        // tamamını kaplar. Güvenilir bir detector bubble varsa
-                        // zemin güvenli oval içinde kalır; fallback anchor'da ise
-                        // metnin bulunduğu sayfa-kırpılmış alan kullanılır.
-                        // P1 is the exception: its ellipse background spans the
-                        // reliable bubble, covering the line envelope and the masked
-                        // OCR source without leaving the detected bubble.
-                        val usesEnvelopeBackground = !isSubtitleMode &&
-                            placed.layoutResult.bubbleTextLayout != null
-                        val boxLeft: Dp
-                        val boxTop: Dp
-                        val boxRight: Dp
-                        val boxBottom: Dp
-                        if (usesEnvelopeBackground) {
-                            boxLeft = placed.leftDp
-                            boxTop = placed.topDp
-                            boxRight = placed.leftDp + placed.widthDp
-                            boxBottom = placed.topDp + placed.heightDp
-                        } else {
-                            val pageBounds = Rect(
-                                0,
-                                0,
-                                pageOriginalWidth.toInt().coerceAtLeast(1),
-                                pageOriginalHeight.toInt().coerceAtLeast(1)
-                            )
-                            val pageClippedLayout = Rect(block.layoutBox).takeIf {
-                                it.intersect(pageBounds) && !it.isEmpty
-                            }
-                            fun toBackgroundBounds(rect: Rect): OverlayBackgroundBounds =
-                                OverlayBackgroundBounds(
-                                    left = with(density) {
-                                        (rect.left * coordinateScaleX).toDp().value
-                                    },
-                                    top = with(density) {
-                                        (rect.top * coordinateScaleY).toDp().value
-                                    },
-                                    right = with(density) {
-                                        (rect.right * coordinateScaleX).toDp().value
-                                    },
-                                    bottom = with(density) {
-                                        (rect.bottom * coordinateScaleY).toDp().value
-                                    }
-                                )
+                        // Metin ve balon kapsamı: Zemin, orijinal OCR metin alanının
+                        // (boundingBox), tespit edilen balonun (bubbleBox) ve yeni
+                        // yerleştirilen çeviri metninin (placed) tamamını örter.
+                        // Böylece hiçbir orijinal İngilizce harf dışarı taşmaz.
+                        val anchorLeftDp = with(density) { (block.boundingBox.left * coordinateScaleX).toDp() }
+                        val anchorTopDp = with(density) { (block.boundingBox.top * coordinateScaleY).toDp() }
+                        val anchorRightDp = with(density) { (block.boundingBox.right * coordinateScaleX).toDp() }
+                        val anchorBottomDp = with(density) { (block.boundingBox.bottom * coordinateScaleY).toDp() }
 
-                            val placedBounds = OverlayBackgroundBounds(
-                                left = placed.leftDp.value,
-                                top = placed.topDp.value,
-                                right = (placed.leftDp + placed.widthDp).value,
-                                bottom = (placed.topDp + placed.heightDp).value
+                        val hasValidBubble = !block.bubbleBox.isEmpty && block.bubbleBox.width() > 0 && block.bubbleBox.height() > 0
+                        val bubbleLeftDp = if (hasValidBubble) with(density) { (block.bubbleBox.left * coordinateScaleX).toDp() } else anchorLeftDp
+                        val bubbleTopDp = if (hasValidBubble) with(density) { (block.bubbleBox.top * coordinateScaleY).toDp() } else anchorTopDp
+                        val bubbleRightDp = if (hasValidBubble) with(density) { (block.bubbleBox.right * coordinateScaleX).toDp() } else anchorRightDp
+                        val bubbleBottomDp = if (hasValidBubble) with(density) { (block.bubbleBox.bottom * coordinateScaleY).toDp() } else anchorBottomDp
+
+                        val placedLeftDp = placed.leftDp
+                        val placedTopDp = placed.topDp
+                        val placedRightDp = placed.leftDp + placed.widthDp
+                        val placedBottomDp = placed.topDp + placed.heightDp
+
+                        val hasRealMaskBitmap = validMasked != null
+                        val spilledBeyondBubble = !hasValidBubble ||
+                            placedLeftDp < bubbleLeftDp - 4.dp ||
+                            placedTopDp < bubbleTopDp - 4.dp ||
+                            placedRightDp > bubbleRightDp + 4.dp ||
+                            placedBottomDp > bubbleBottomDp + 4.dp
+                        val isPlacedExpanded = spilledBeyondBubble ||
+                            (placed.fallbackSourceBounds != null && !(hasRealMaskBitmap && hasValidBubble && block.isBubble))
+
+                        val isOvalFallback = !isSubtitleMode && !isRectangularBox &&
+                            (contour == null || !contour.isUsable)
+                        val baseMarginDp = if (hasRealMaskBitmap &&
+                            hasValidBubble &&
+                            block.isBubble &&
+                            !isPlacedExpanded &&
+                            bubbleStyle != "Klasik Kutu" &&
+                            bubbleStyle != "Koyu Zemin"
+                        ) {
+                            0f
+                        } else {
+                            2f
+                        }
+                        // When a real masked bitmap already erased the original text inside the bubble,
+                        // keep the Layer 1 fill strictly within the separated placement bounds and never
+                        // trigger the 1.50x oval corner bloat that paints over neighboring bubbles/art.
+                        val useTrimmedPlacedBg = hasRealMaskBitmap &&
+                            hasValidBubble &&
+                            block.isBubble &&
+                            bubbleStyle == "Doğal Balon" &&
+                            contour == null &&
+                            !isPlacedExpanded
+                        val bgBubbleL = if (useTrimmedPlacedBg) placedLeftDp.value else bubbleLeftDp.value
+                        val bgBubbleT = if (useTrimmedPlacedBg) placedTopDp.value else bubbleTopDp.value
+                        val bgBubbleR = if (useTrimmedPlacedBg) placedRightDp.value else bubbleRightDp.value
+                        val bgBubbleB = if (useTrimmedPlacedBg) placedBottomDp.value else bubbleBottomDp.value
+                        val bgAnchorL = if (useTrimmedPlacedBg) placedLeftDp.value else anchorLeftDp.value
+                        val bgAnchorT = if (useTrimmedPlacedBg) placedTopDp.value else anchorTopDp.value
+                        val bgAnchorR = if (useTrimmedPlacedBg) placedRightDp.value else anchorRightDp.value
+                        val bgAnchorB = if (useTrimmedPlacedBg) placedBottomDp.value else anchorBottomDp.value
+                        val resolvedBoundsDp = resolveOverlayBackgroundBoundsDp(
+                            isSubtitleMode = isSubtitleMode,
+                            isOvalFallback = isOvalFallback && !hasRealMaskBitmap,
+                            anchorLeftDp = bgAnchorL,
+                            anchorTopDp = bgAnchorT,
+                            anchorRightDp = bgAnchorR,
+                            anchorBottomDp = bgAnchorB,
+                            bubbleLeftDp = bgBubbleL,
+                            bubbleTopDp = bgBubbleT,
+                            bubbleRightDp = bgBubbleR,
+                            bubbleBottomDp = bgBubbleB,
+                            placedLeftDp = placedLeftDp.value,
+                            placedTopDp = placedTopDp.value,
+                            placedRightDp = placedRightDp.value,
+                            placedBottomDp = placedBottomDp.value,
+                            marginDp = baseMarginDp
+                        )
+                        val didOvalExpand = isOvalFallback && !hasRealMaskBitmap && hasValidBubble && (
+                            resolvedBoundsDp.width > (bubbleRightDp - bubbleLeftDp).value + 10f ||
+                                resolvedBoundsDp.height > (bubbleBottomDp - bubbleTopDp).value + 10f
                             )
-                            val reliableBackgroundBubble = if (isSubtitleMode) {
-                                null
-                            } else {
-                                BubbleLayoutGeometry.reliableBubbleBounds(
-                                    bubble = block.bubbleBox,
-                                    anchor = block.boundingBox,
-                                    pageBounds = pageBounds,
-                                    requireDistinctBubble = true
-                                )
-                            }
-                            // Only a distinct detector bubble that still covers the
-                            // page-clipped layout, OCR anchor, and placed text box may
-                            // use the safe-oval background. Fallback boxes must be drawn
-                            // at their own page-clipped location instead.
-                            val safeBackground = BubbleBackgroundGeometry.safeOvalForBackground(
-                                reliableBubble = reliableBackgroundBubble?.let {
-                                    toBackgroundBounds(it)
-                                },
-                                anchor = if (isSubtitleMode) {
-                                    null
+                        val isFallbackExpanded = isPlacedExpanded || didOvalExpand
+                        val drawBubbleBorder = shouldDrawNaturalBubbleBorder(
+                            isSubtitleMode = isSubtitleMode,
+                            isBubble = block.isBubble,
+                            hasRealMaskBitmap = hasRealMaskBitmap,
+                            isFallbackExpanded = isFallbackExpanded,
+                            bubbleStyle = bubbleStyle
+                        )
+                        val boxLeft = resolvedBoundsDp.left.dp
+                        val boxTop = resolvedBoundsDp.top.dp
+                        val boxWidth = resolvedBoundsDp.width.dp
+                        val boxHeight = resolvedBoundsDp.height.dp
+
+                        val cachedBackgroundPath = remember(
+                            block,
+                            contour,
+                            isRectangularBox,
+                            isSubtitleMode,
+                            isFloatingHaloText,
+                            hasValidBubble,
+                            bubbleLeftDp,
+                            bubbleTopDp,
+                            bubbleRightDp,
+                            bubbleBottomDp,
+                            boxLeft,
+                            boxTop,
+                            boxWidth,
+                            boxHeight,
+                            coordinateScaleX,
+                            coordinateScaleY,
+                            density
+                        ) {
+                            if (!isFloatingHaloText && contour != null && contour.isUsable && !isRectangularBox && !isSubtitleMode) {
+                                val bubbleRect = if (hasValidBubble) {
+                                    val left = with(density) { (bubbleLeftDp - boxLeft).toPx() }
+                                    val top = with(density) { (bubbleTopDp - boxTop).toPx() }
+                                    val right = with(density) { (bubbleRightDp - boxLeft).toPx() }
+                                    val bottom = with(density) { (bubbleBottomDp - boxTop).toPx() }
+                                    RectF(left, top, right, bottom)
                                 } else {
-                                    toBackgroundBounds(block.boundingBox)
-                                },
-                                preparedLayout = pageClippedLayout?.let { toBackgroundBounds(it) },
-                                placed = placedBounds,
-                                safeOval = if (isSubtitleMode) {
-                                    null
-                                } else {
-                                    BubbleLayoutGeometry.safeTextBounds(block.bubbleBox)?.let {
-                                        toBackgroundBounds(it)
-                                    }
+                                    RectF(0f, 0f, with(density) { boxWidth.toPx() }, with(density) { boxHeight.toPx() })
                                 }
-                            )
-                            val sourceRect = if (isSubtitleMode) {
-                                null
-                            } else if (safeBackground != null) {
-                                // Old cache entries may still carry a layout box outside the
-                                // ellipse-safe area; clamp the background source at draw time.
-                                BubbleLayoutGeometry.clampToSafeOval(block.layoutBox, block.bubbleBox)
-                                    ?: pageClippedLayout
+                                buildContourPath(contour, bubbleRect).asComposePath()
                             } else {
-                                pageClippedLayout
+                                null
                             }
-                            val resolved = BubbleBackgroundGeometry.resolveSource(
-                                placed = placedBounds,
-                                source = sourceRect?.let { toBackgroundBounds(it) },
-                                safe = safeBackground
-                            )
-                            boxLeft = resolved.left.dp
-                            boxTop = resolved.top.dp
-                            boxRight = resolved.right.dp
-                            boxBottom = resolved.bottom.dp
                         }
-                        val boxWidth = (boxRight - boxLeft).coerceAtLeast(1.dp)
-                        val boxHeight = (boxBottom - boxTop).coerceAtLeast(1.dp)
-                        val cornerRadius = if (isSubtitleMode) 6.dp else {
-                            (minOf(boxWidth.value, boxHeight.value) * 0.45f).coerceIn(4f, 26f).dp
-                        }
+
                         Box(
                             modifier = Modifier
                                 .absoluteOffset(x = boxLeft, y = boxTop)
                                 .width(boxWidth)
                                 .height(boxHeight)
                                 .drawBehind {
-                                    if (size.width <= 0f || size.height <= 0f) return@drawBehind
-                                    if (usesEnvelopeBackground) {
-                                        val inset = minOf(
-                                            1.dp.toPx(),
-                                            placed.paddingHDp.toPx(),
-                                            placed.paddingVDp.toPx()
-                                        )
-                                        val ovalWidth = (size.width - inset * 2f)
-                                            .coerceAtLeast(0f)
-                                        val ovalHeight = (size.height - inset * 2f)
-                                            .coerceAtLeast(0f)
-                                        if (ovalWidth <= 0f || ovalHeight <= 0f) {
-                                            return@drawBehind
-                                        }
-                                        drawOval(
-                                            color = boxBackground,
-                                            topLeft = Offset(inset, inset),
-                                            size = Size(ovalWidth, ovalHeight)
-                                        )
+                                    if (isFloatingHaloText || size.width <= 0f || size.height <= 0f) return@drawBehind
+                                    // In Doğal Balon mode, if the masked bitmap already erased original text
+                                    // and the bubble did not expand, skip drawing an opaque Layer 1 fill that
+                                    // could obscure hand-drawn cloud/tail contours.
+                                    if (hasRealMaskBitmap &&
+                                        bubbleStyle == "Doğal Balon" &&
+                                        !isSubtitleMode
+                                    ) {
+                                        return@drawBehind
+                                    }
+                                    val isDark = block.isDarkBubble || bubbleStyle == "Koyu Zemin"
+                                    val borderColor = if (isDark) {
+                                        Color.White.copy(alpha = 0.85f)
                                     } else {
+                                        Color.Black.copy(alpha = 0.90f)
+                                    }
+
+                                    if (cachedBackgroundPath != null) {
+                                        // 1. Yumuşak iç kontur zemin dolgusu
+                                        drawPath(
+                                            path = cachedBackgroundPath,
+                                            color = boxBackground
+                                        )
+                                        if (drawBubbleBorder && !(hasRealMaskBitmap && bubbleStyle == "Doğal Balon" && block.isBubble)) {
+                                            // 2. Maske yoksa mürekkep sızıntısını örten dolgu ve yapay çerçeve (Doğal Balon + gerçek maskede yapay siyah kontur çizme)
+                                            drawPath(
+                                                path = cachedBackgroundPath,
+                                                color = boxBackground,
+                                                style = Stroke(
+                                                    width = with(density) { 2.dp.toPx() },
+                                                    cap = StrokeCap.Round,
+                                                    join = StrokeJoin.Round
+                                                )
+                                            )
+                                            drawPath(
+                                                path = cachedBackgroundPath,
+                                                color = borderColor,
+                                                style = Stroke(
+                                                    width = with(density) { 1.5.dp.toPx() },
+                                                    cap = StrokeCap.Round,
+                                                    join = StrokeJoin.Round
+                                                )
+                                            )
+                                        }
+                                    } else if (isRectangularBox || isSubtitleMode) {
                                         drawRoundRect(
                                             color = boxBackground,
                                             size = size,
-                                            cornerRadius = CornerRadius(cornerRadius.toPx())
+                                            cornerRadius = CornerRadius(6.dp.toPx())
                                         )
+                                        if (drawBubbleBorder && shouldDrawRectangularBorder(
+                                                isSubtitleMode = isSubtitleMode,
+                                                isRectangularBox = isRectangularBox,
+                                                isBubble = block.isBubble
+                                            )
+                                        ) {
+                                            drawRoundRect(
+                                                color = borderColor,
+                                                size = size,
+                                                cornerRadius = CornerRadius(6.dp.toPx()),
+                                                style = Stroke(width = with(density) { 1.5.dp.toPx() })
+                                            )
+                                        }
+                                    } else {
+                                        drawOval(
+                                            color = boxBackground,
+                                            size = size
+                                        )
+                                        if (drawBubbleBorder) {
+                                            drawOval(
+                                                color = borderColor,
+                                                size = size,
+                                                style = Stroke(width = with(density) { 1.5.dp.toPx() })
+                                            )
+                                        }
                                     }
                                 }
                                 .combinedClickable(
@@ -2064,19 +2905,12 @@ fun ReaderPageContainer(
 
                     // Katman 2: metinler ve kırpılmış orijinal görseller,
                     // zeminlerin üstünde.
-                    placedOverlays.forEach { placed ->
+                    placedOverlays.forEachIndexed { placedIndex, placed ->
                         val block = placed.block
-                        key("$pageIndex:${block.boundingBox}:${block.originalText}") {
+                        key("$pageIndex:$placedIndex:${block.boundingBox}:${block.originalText}") {
                         val overlayKey = "$pageIndex:${block.boundingBox}:${block.originalText}:${placed.showOriginalFallback}"
                         val isPeekHidden = peekHiddenStates[overlayKey] ?: placed.showOriginalFallback
-                        var showFallbackTranslation by remember(
-                            block.boundingBox,
-                            block.originalText,
-                            block.translatedText
-                        ) {
-                            mutableStateOf(false)
-                        }
-                        val isSubtitleMode = bubbleStyle == "Alt Yazı (Şeffaf)" || !block.isBubble
+                        val isSubtitleMode = bubbleStyle == "Alt Yazı (Şeffaf)"
 
                         val boxWidth = placed.widthDp
                         val boxHeight = placed.heightDp
@@ -2186,20 +3020,14 @@ fun ReaderPageContainer(
                                     .width(boxWidth)
                                     .height(boxHeight)
                                     .clip(RoundedCornerShape(6.dp))
-                                    .then(
-                                        if (placed.showOriginalFallback) {
-                                            Modifier.clickable(
-                                                interactionSource = null,
-                                                indication = null
-                                            ) { showFallbackTranslation = true }
-                                        } else {
-                                            Modifier.clickable { peekHiddenStates[overlayKey] = false }
-                                        }
-                                    )
+                                    .clickable { peekHiddenStates[overlayKey] = false }
                             ) {
-                                if (cropBitmap != null) {
+                                if (cropBitmap != null && !cropBitmap.isRecycled) {
+                                    val cropImageBitmap = remember(cropBitmap) {
+                                        cropBitmap.asImageBitmap().apply { prepareToDraw() }
+                                    }
                                     Image(
-                                        bitmap = cropBitmap.asImageBitmap(),
+                                        bitmap = cropImageBitmap,
                                         contentDescription = "Orijinal Metin",
                                         modifier = Modifier.matchParentSize(),
                                         contentScale = ContentScale.Fit
@@ -2221,6 +3049,7 @@ fun ReaderPageContainer(
                                             .align(Alignment.TopEnd)
                                             .padding(2.dp)
                                             .background(Color(0xFF008577).copy(alpha = 0.88f), RoundedCornerShape(3.dp))
+                                            .clickable { peekHiddenStates[overlayKey] = false }
                                             .padding(horizontal = 4.dp, vertical = 1.dp)
                                     ) {
                                         Text(
@@ -2232,28 +3061,33 @@ fun ReaderPageContainer(
                                     }
                                 }
                             }
-                        } else {
+                        } else if (canRenderOverlayBox(placed)) {
+                            val isFloatingHaloText = (!block.isBubble && validMasked != null && bubbleStyle == "Doğal Balon") ||
+                                resolveShouldDrawFloatingHaloText(
+                                    isBubble = block.isBubble,
+                                    hasBackgroundColor = block.backgroundColor != null && !(validMasked != null && bubbleStyle == "Doğal Balon"),
+                                    bubbleStyle = bubbleStyle
+                                )
                             val textColor = when {
-                                isSubtitleMode || !block.isBubble -> Color.White
-                                bubbleStyle == "Koyu Zemin" -> Color.White
-                                block.backgroundColor != null -> {
-                                    contrastingTextColor(block.backgroundColor)
-                                }
+                                isSubtitleMode || bubbleStyle == "Koyu Zemin" -> Color.White
+                                !block.isBubble && bubbleStyle == "Doğal Balon" && block.sampledTextColor != null ->
+                                    Color(block.sampledTextColor)
+                                block.backgroundColor != null -> contrastingTextColor(
+                                    block.backgroundColor,
+                                    effectiveAlpha = if (block.isDarkBubble || validMasked != null) 1f else userAlpha
+                                )
                                 block.isDarkBubble -> Color.White
                                 else -> Color.Black
                             }
-
-                            val textShadowColor = when {
-                                block.backgroundColor != null -> {
-                                    if (textColor == Color.Black) Color.White.copy(alpha = 0.55f)
-                                    else Color.Black.copy(alpha = 0.55f)
+                            val haloStrokeColor = if (isFloatingHaloText) {
+                                if (!block.isBubble && bubbleStyle == "Doğal Balon" && block.sampledOutlineColor != null) {
+                                    Color(block.sampledOutlineColor)
+                                } else {
+                                    resolveFloatingHaloStrokeColor(textColor)
                                 }
-                                !block.isBubble || isSubtitleMode -> {
-                                    if (block.isDarkBubble) Color.White.copy(alpha = 0.4f)
-                                    else Color.Black.copy(alpha = 0.35f)
-                                }
-                                else -> null
-                            }
+                            } else null
+                            val textShadowColor = if (isSubtitleMode) Color.Black.copy(alpha = 0.55f) else null
+                            // Dead fallbackContourClipPath removed: bubbleTextLayout already fits inside contour.
 
                             Box(
                                 modifier = Modifier
@@ -2274,32 +3108,64 @@ fun ReaderPageContainer(
                                     if (staticLayout == null && bubbleLayout?.lines.isNullOrEmpty()) {
                                         return@Canvas
                                     }
-                                    // The placement pass normally routes non-fitting layouts to
-                                    // the explicit fallback UI above. Guard again at draw time
-                                    // so stale or rounded measurements can never clip text.
-                                    if (!layoutResult.fitsInside && !placed.forceTextToFitBox) return@Canvas
                                     if (size.width <= 0f || size.height <= 0f) return@Canvas
 
-                                    val layoutWidth = layoutResult.layoutWidthPx
+                                    val rawLayoutWidth = layoutResult.layoutWidthPx
                                     val layoutHeight = layoutResult.layoutHeightPx
-                                    if (layoutWidth <= 0f || layoutHeight <= 0f) return@Canvas
+                                    if (rawLayoutWidth <= 0f || layoutHeight <= 0f) return@Canvas
 
-                                    // Compose's Canvas and the fitted layout can differ by a
-                                    // fractional pixel after dp/px conversion. Shrink only
-                                    // when necessary, then center the complete layout.
-                                    val drawScale = minOf(
-                                        1f,
-                                        size.width / layoutWidth,
-                                        size.height / layoutHeight
+                                    // Balona dinamik ölçekleme: Her boyuttaki metin balona tam oturur
+                                    val transform = computeCanvasTextTransform(
+                                        canvasWidthPx = size.width,
+                                        canvasHeightPx = size.height,
+                                        layoutWidthPx = rawLayoutWidth,
+                                        layoutHeightPx = layoutHeight,
+                                        maxLineWidthPx = layoutResult.maxLineWidthPx
                                     )
-                                    val drawnWidth = layoutWidth * drawScale
-                                    val drawnHeight = layoutHeight * drawScale
                                     val nativeCanvas = drawContext.canvas.nativeCanvas
-                                    // Both layout paths own an independent TextPaint, so styling
-                                    // here cannot alter another block's layout.
                                     val textPaint = bubbleLayout?.let { layoutResult.bubbleTextPaint }
                                         ?: staticLayout?.paint
                                         ?: return@Canvas
+                                    textPaint.isFakeBoldText = false
+                                    val saveCount = nativeCanvas.save()
+                                    nativeCanvas.translate(
+                                        transform.translateX,
+                                        transform.translateY
+                                    )
+                                    nativeCanvas.scale(transform.scale, transform.scale)
+                                    if (isFloatingHaloText && haloStrokeColor != null) {
+                                        val prevStyle = textPaint.style
+                                        val prevStrokeWidth = textPaint.strokeWidth
+                                        val prevStrokeJoin = textPaint.strokeJoin
+                                        val prevStrokeCap = textPaint.strokeCap
+                                        textPaint.clearShadowLayer()
+                                        textPaint.style = android.graphics.Paint.Style.STROKE
+                                        val safeScale = transform.scale.coerceAtLeast(0.5f)
+                                        val minStrokePx = with(density) { 2.0.dp.toPx() } / safeScale
+                                        val maxStrokePx = with(density) { 4.8.dp.toPx() } / safeScale
+                                        textPaint.strokeWidth = (textPaint.textSize * 0.22f)
+                                            .coerceIn(minStrokePx, maxStrokePx)
+                                        textPaint.strokeJoin = android.graphics.Paint.Join.ROUND
+                                        textPaint.strokeCap = android.graphics.Paint.Cap.ROUND
+                                        textPaint.color = haloStrokeColor.toArgb()
+                                        if (bubbleLayout != null) {
+                                            bubbleLayout.lines.forEach { line ->
+                                                nativeCanvas.drawText(
+                                                    line.text,
+                                                    line.leftPx,
+                                                    line.baselinePx,
+                                                    textPaint
+                                                )
+                                            }
+                                        } else {
+                                            staticLayout?.draw(nativeCanvas)
+                                        }
+                                        textPaint.style = prevStyle
+                                        textPaint.strokeWidth = prevStrokeWidth
+                                        textPaint.strokeJoin = prevStrokeJoin
+                                        textPaint.strokeCap = prevStrokeCap
+                                    }
+                                    textPaint.style = android.graphics.Paint.Style.FILL
                                     textPaint.color = textColor.toArgb()
                                     if (textShadowColor != null) {
                                         textPaint.setShadowLayer(
@@ -2311,15 +3177,6 @@ fun ReaderPageContainer(
                                     } else {
                                         textPaint.clearShadowLayer()
                                     }
-                                    // Çakışma nedeniyle daraltılan kutularda yazı
-                                    // kalınlaştırılarak okunabilirlik korunur.
-                                    textPaint.isFakeBoldText = placed.boldBoost
-                                    val saveCount = nativeCanvas.save()
-                                    nativeCanvas.translate(
-                                        (size.width - drawnWidth) / 2f,
-                                        (size.height - drawnHeight) / 2f
-                                    )
-                                    nativeCanvas.scale(drawScale, drawScale)
                                     if (bubbleLayout != null) {
                                         bubbleLayout.lines.forEach { line ->
                                             nativeCanvas.drawText(
@@ -2346,25 +3203,6 @@ fun ReaderPageContainer(
                                     }
                                 }
                             }
-                        }
-                        if (placed.showOriginalFallback && showFallbackTranslation) {
-                            AlertDialog(
-                                onDismissRequest = { showFallbackTranslation = false },
-                                title = { Text("Yerleşime sığmayan çeviri") },
-                                text = {
-                                    Text(
-                                        text = block.translatedText,
-                                        modifier = Modifier
-                                            .heightIn(max = 280.dp)
-                                            .verticalScroll(rememberScrollState())
-                                    )
-                                },
-                                confirmButton = {
-                                    TextButton(onClick = { showFallbackTranslation = false }) {
-                                        Text("Kapat")
-                                    }
-                                }
-                            )
                         }
                         }
                     }
@@ -2447,49 +3285,106 @@ fun ReaderPageContainer(
                         }
 
                         detectedBubbles.forEach { bubble ->
-                            val normalizedRect = Rect(
-                                (bubble.bounds.left * renderedBitmap.width).toInt(),
-                                (bubble.bounds.top * renderedBitmap.height).toInt(),
-                                (bubble.bounds.right * renderedBitmap.width).toInt(),
-                                (bubble.bounds.bottom * renderedBitmap.height).toInt()
-                            )
-                            drawDebugBox(
-                                normalizedRect,
-                                widthScale,
-                                widthScale,
-                                android.graphics.Color.rgb(0, 229, 255),
-                                "Aday ${bubble.label} #${bubble.id} (${(bubble.confidence * 100).toInt()}%)",
-                                strokePx,
-                                cornerPx
-                            )
+                            val left = bubble.bounds.left * renderedBitmap.width * widthScale
+                            val top = bubble.bounds.top * renderedBitmap.height * widthScale
+                            val right = bubble.bounds.right * renderedBitmap.width * widthScale
+                            val bottom = bubble.bounds.bottom * renderedBitmap.height * widthScale
+                            val label = "Aday ${bubble.label} #${bubble.id} (${(bubble.confidence * 100).toInt()}%)"
+
+                            if (bubble.contourProfile != null && bubble.contourProfile.isUsable) {
+                                val contourPath = buildContourPath(bubble.contourProfile, RectF(left, top, right, bottom))
+                                boxPaint.color = android.graphics.Color.argb(38, 0, 229, 255)
+                                boxPaint.style = android.graphics.Paint.Style.FILL
+                                nativeCanvas.drawPath(contourPath, boxPaint)
+
+                                boxPaint.color = android.graphics.Color.rgb(0, 229, 255)
+                                boxPaint.style = android.graphics.Paint.Style.STROKE
+                                boxPaint.strokeWidth = strokePx
+                                nativeCanvas.drawPath(contourPath, boxPaint)
+
+                                val metrics = textPaint.fontMetrics
+                                val labelWidth = textPaint.measureText(label)
+                                val labelHeight = metrics.descent - metrics.ascent
+                                val labelLeft = left.coerceIn(
+                                    0f,
+                                    (size.width - labelWidth - horizontalPadding * 2).coerceAtLeast(0f)
+                                )
+                                val labelTop = (top - labelHeight - verticalPadding * 2)
+                                    .coerceIn(0f, (size.height - labelHeight - verticalPadding * 2).coerceAtLeast(0f))
+                                labelPaint.color = android.graphics.Color.rgb(0, 229, 255)
+                                nativeCanvas.drawRect(
+                                    labelLeft,
+                                    labelTop,
+                                    labelLeft + labelWidth + horizontalPadding * 2,
+                                    labelTop + labelHeight + verticalPadding * 2,
+                                    labelPaint
+                                )
+                                textPaint.color = android.graphics.Color.BLACK
+                                nativeCanvas.drawText(
+                                    label,
+                                    labelLeft + horizontalPadding,
+                                    labelTop + verticalPadding - metrics.ascent,
+                                    textPaint
+                                )
+                            } else {
+                                val normalizedRect = Rect(
+                                    (bubble.bounds.left * renderedBitmap.width).toInt(),
+                                    (bubble.bounds.top * renderedBitmap.height).toInt(),
+                                    (bubble.bounds.right * renderedBitmap.width).toInt(),
+                                    (bubble.bounds.bottom * renderedBitmap.height).toInt()
+                                )
+                                drawDebugBox(
+                                    normalizedRect,
+                                    widthScale,
+                                    widthScale,
+                                    android.graphics.Color.rgb(0, 229, 255),
+                                    label,
+                                    strokePx,
+                                    cornerPx
+                                )
+                            }
                         }
 
                         translatedBlocks.forEachIndexed { idx, block ->
-                            drawDebugBox(
-                                block.bubbleBox,
-                                coordinateScaleX,
-                                coordinateScaleY,
-                                android.graphics.Color.rgb(224, 64, 251),
-                                "Ham balon #${idx + 1} [${block.bubbleBox.width()}x${block.bubbleBox.height()}]",
-                                with(density) { 2.dp.toPx() },
-                                cornerPx
-                            )
+                            if (block.contourProfile != null && block.contourProfile.isUsable) {
+                                val left = block.bubbleBox.left * coordinateScaleX
+                                val top = block.bubbleBox.top * coordinateScaleY
+                                val right = block.bubbleBox.right * coordinateScaleX
+                                val bottom = block.bubbleBox.bottom * coordinateScaleY
+                                val contourPath = buildContourPath(block.contourProfile, RectF(left, top, right, bottom))
+                                boxPaint.color = android.graphics.Color.rgb(224, 64, 251)
+                                boxPaint.style = android.graphics.Paint.Style.STROKE
+                                boxPaint.strokeWidth = with(density) { 2.dp.toPx() }
+                                nativeCanvas.drawPath(contourPath, boxPaint)
+                            } else {
+                                drawDebugBox(
+                                    block.bubbleBox,
+                                    coordinateScaleX,
+                                    coordinateScaleY,
+                                    android.graphics.Color.rgb(224, 64, 251),
+                                    "Ham balon #${idx + 1} [${block.bubbleBox.width()}x${block.bubbleBox.height()}]",
+                                    with(density) { 2.dp.toPx() },
+                                    cornerPx
+                                )
+                            }
                             val placed = if (translationActive) {
                                 debugPlacedOverlays.firstOrNull {
                                     it.block.boundingBox == block.boundingBox &&
                                         it.block.originalText == block.originalText
                                 }
                             } else null
+                            val safeScaleX = coordinateScaleX.coerceAtLeast(0.0001f)
+                            val safeScaleY = coordinateScaleY.coerceAtLeast(0.0001f)
                             val targetBox = if (placed != null) {
                                 Rect(
-                                    (with(density) { placed.leftDp.toPx() } / coordinateScaleX)
+                                    (with(density) { placed.leftDp.toPx() } / safeScaleX)
                                         .roundToInt(),
-                                    (with(density) { placed.topDp.toPx() } / coordinateScaleY)
+                                    (with(density) { placed.topDp.toPx() } / safeScaleY)
                                         .roundToInt(),
                                     (with(density) { (placed.leftDp + placed.widthDp).toPx() } /
-                                        coordinateScaleX).roundToInt(),
+                                        safeScaleX).roundToInt(),
                                     (with(density) { (placed.topDp + placed.heightDp).toPx() } /
-                                        coordinateScaleY).roundToInt()
+                                        safeScaleY).roundToInt()
                                 )
                             } else {
                                 block.layoutBox

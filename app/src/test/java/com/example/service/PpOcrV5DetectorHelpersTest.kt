@@ -8,14 +8,18 @@ import org.junit.Test
 class PpOcrV5DetectorHelpersTest {
 
     @Test
-    fun `scaled size keeps stride and resize long ratio`() {
-        val large = PpOcrV5DetPreprocess.scaledSize(800, 600, 960)
-        assertEquals(960, large[0])
-        assertEquals(736, large[1])
+    fun `scaled size keeps stride and avoids upscaling`() {
+        val medium = PpOcrV5DetPreprocess.scaledSize(800, 600, 960)
+        assertEquals(800, medium[0])
+        assertEquals(608, medium[1])
 
         val small = PpOcrV5DetPreprocess.scaledSize(160, 80, 960)
-        assertEquals(960, small[0])
-        assertEquals(480, small[1])
+        assertEquals(160, small[0])
+        assertEquals(96, small[1])
+
+        val large = PpOcrV5DetPreprocess.scaledSize(1920, 1080, 960)
+        assertEquals(960, large[0])
+        assertEquals(544, large[1])
     }
 
     @Test
@@ -72,6 +76,31 @@ class PpOcrV5DetectorHelpersTest {
         assertEquals(1, boxes.size)
         assertTrue(boxes[0].score > 0.99f)
         assertTrue(boxes[0].left < 8f && boxes[0].right > 31f)
+    }
+
+    @Test
+    fun `scaledSize preserves horizontal aspect on wide small-font line crops`() {
+        val wideLine = PpOcrV5DetPreprocess.scaledSize(140, 20, limitSide = 960, minSide = 480)
+        assertTrue("Width should be >= 480 for small line crop", wideLine[0] >= 480)
+        assertTrue("Width must remain multiple of 32", wideLine[0] % 32 == 0)
+        assertTrue("Height must remain multiple of 32", wideLine[1] % 32 == 0)
+        assertTrue("Horizontal aspect must be preserved", wideLine[0] > wideLine[1] * 4)
+    }
+
+    @Test
+    fun `scaledSize and detectBoxes preserve stacked lines in narrow vertical strip`() {
+        val stripSize = PpOcrV5DetPreprocess.scaledSize(48, 180, limitSide = 960, minSide = 480)
+        assertTrue("Narrow strip should upscale cleanly", stripSize[1] >= 480)
+        assertEquals(0, stripSize[0] % 32)
+        assertEquals(0, stripSize[1] % 32)
+
+        val w = 32
+        val h = 120
+        val prob = FloatArray(w * h)
+        for (y in 12 until 24) for (x in 6 until 26) prob[y * w + x] = 0.92f
+        for (y in 70 until 82) for (x in 6 until 26) prob[y * w + x] = 0.90f
+        val boxes = PpOcrV5DetPostProcess.detectBoxes(prob, w, h)
+        assertEquals(2, boxes.size)
     }
 
     private fun assertClose(expected: Float, actual: Float) {

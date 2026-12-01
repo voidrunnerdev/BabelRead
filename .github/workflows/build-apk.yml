@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-release-apk:
     name: Build signed release APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
 
     steps:
@@ -28,7 +28,6 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          cmdline-tools-version: '12.0'
           packages: 'platforms;android-36.1 build-tools;36.0.0'
 
       - name: Set up Gradle
@@ -74,18 +73,18 @@ jobs:
         run: |
           sha=$(sha256sum "BabelRead-${GITHUB_REF_NAME}.apk" | awk '{print $1}')
           cat > release-notes.md <<EOF
-          **Erken beta sürümü.** Hatalar ve eksik özellikler olabilir.
+          **BabelRead ${GITHUB_REF_NAME} kararlı sürümü.**
 
-          - Kütüphane klasörlerini toplu CBZ içe aktarma eklendi; her alt klasördeki CBZ dosyaları ayrı manga olarak eklenir.
-          - Birden fazla arşiv veya PDF'yi ayrı manga ya da tek manganın sıralı bölümleri olarak içe aktarma eklendi.
-          - Kütüphanede çoklu seçim ve seçilen mangaları sıralı bölümlerle birleştirme eklendi.
-          - Ayarlardan arayüz dili seçimi eklendi (10 popüler dil + sistem varsayılanı).
-          - BabelRead hiçbir manga içeriği veya eklenti deposu barındırmaz; tüm içerik kullanıcının eklediği kaynaklardan gelir.
-          - Eklenen eklentiler ve depolar kullanıcıya aittir; kullanım sorumluluğu kullanıcıdadır.
-          - Balon/metin tespit modeli Apache-2.0 lisanslıdır. Ayrıntılar: THIRD_PARTY_NOTICES.md
-          - Bulut tabanlı bir çeviri motoru (Gemini, DeepL, Google) seçilirse, çevrilecek metin ilgili sağlayıcıya gönderilir. Cihaz üstü ML Kit seçeneğinde metin cihazdan çıkmaz.
+          - Çift model cihaz üstü konuşma balonu ve serbest metin tespiti (`YOLO11s-seg` + `RT-DETR-v2`).
+          - Hibrit OCR (`PP-OCRv5` ONNX + Google ML Kit, İngilizce sözlük düzeltme ve bitişik satır ayırıcı).
+          - `AOT-GAN` (`aot_manga.onnx`) ile cihaz üstü yapay zekâ arka plan onarımı (inpainting).
+          - Tam Türkçe karakter destekli `Balsamiq Sans` dizgisi, sayfa geneli punto uyumu ve orijinal stil örnekleme.
+          - Mihon/Keiyoushi eklenti uyumluluğu, yerel arşiv (CBZ/ZIP/CBR/RAR/PDF) ve SAF klasör içe aktarma.
+          - BabelRead hiçbir manga içeriği veya eklenti deposu barındırmaz; eklenen depolar ve içerikler kullanıcıya aittir.
+          - Üçüncü taraf model ve font lisansları (MIT, Apache-2.0, AGPL-3.0, GPL-3.0, OFL-1.1) için: `THIRD_PARTY_NOTICES.md`
+          - Bulut tabanlı bir çeviri motoru (Gemini, DeepL, Google) seçilirse, çevrilecek metin ilgili sağlayıcıya gönderilir; cihaz üstü ML Kit seçeneğinde metin cihazdan çıkmaz.
 
-          Bu APK, aynı imza anahtarıyla imzalanan sonraki sürümlerin üzerine kurulabilir. Daha önceki hata ayıklama imzalı test sürümünü kullanıyorsan önce kaldırman gerekir.
+          Bu APK, aynı sürüm imzalama anahtarıyla imzalandığı için önceki beta sürümlerinin üzerine güncelleme olarak kurulabilir.
 
           SHA-256: ${sha}
           EOF
@@ -97,5 +96,5 @@ jobs:
           files: BabelRead-${{ github.ref_name }}.apk
           name: BabelRead ${{ github.ref_name }}
           body_path: release-notes.md
-          prerelease: true
+          prerelease: false
           fail_on_unmatched_files: true

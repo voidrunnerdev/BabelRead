@@ -5,7 +5,9 @@ import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
@@ -36,13 +38,18 @@ import com.example.extensions.ExtensionMangaSource
 import com.example.i18n.TranslationLanguages
 import eu.kanade.tachiyomi.source.model.FilterList
 import com.example.service.BubbleBox
+import com.example.service.BubbleDetectionOutput
 import com.example.service.BubbleDetector
+import com.example.service.DetectorModel
 import com.example.service.BulkLocalImportResult
 import com.example.service.LocalMangaImporter
 import com.example.service.TextBlockObj
 import com.example.service.TranslationRequest
 import com.example.service.TranslationService
+import com.example.util.BubbleContourExtractor
 import com.example.util.BubbleLayoutGeometry
+import com.example.util.OriginalTextStyleSampler
+import com.example.util.ContourScanlineProfile
 import com.example.util.ReaderBitmapPolicy
 import com.example.work.NewChapterWorker
 import kotlinx.coroutines.*
@@ -417,7 +424,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                         } catch (t: Throwable) {
                             GlobalSearchGroup(source.name, emptyList(), t.detailedMessage())
                         }
-                        _globalSearchGroups.value = _globalSearchGroups.value + group
+                        _globalSearchGroups.update { it + group }
                     }
                 }
             }
@@ -877,6 +884,19 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
             uploadDate = "Bugün",
             language = "en"
         )
+        readerGeneration.incrementAndGet()
+        translationSequenceJob?.cancel()
+        translationSequenceJob = null
+        detectionPrefetchJob?.cancel()
+        detectionPrefetchJob = null
+        translationJobs.values.forEach { it.cancel() }
+        translationJobs.clear()
+        inProgressPages.clear()
+        _isTranslationLoading.value = false
+        prefetchJobMap.values.forEach { it.cancel() }
+        prefetchJobMap.clear()
+        activePageJobs.values.forEach { it.cancel() }
+        activePageJobs.clear()
         quickReadPayload = QuickReadPayload(manga = manga, chapter = chapter, pages = pages)
         _readerManga.value = manga
         _readerChapters.value = listOf(chapter)
@@ -888,10 +908,10 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         _readerLoading.value = false
         _translatedPagesMap.value = emptyMap()
         _detectedBubblesMap.value = emptyMap()
+        _detectedPanelsMap.value = emptyMap()
         _maskedPagesMap.value = emptyMap()
+        clearSessionMaskedFiles()
         _translationActive.value = false
-        detectionPrefetchJob?.cancel()
-        detectionPrefetchJob = null
         translationPipelineCursor = 0
         evictReaderBitmapCaches()
         viewModelScope.launch {
@@ -1251,6 +1271,9 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
     private val _detectedBubblesMap = MutableStateFlow<Map<Int, List<BubbleBox>>>(emptyMap())
     val detectedBubblesMap = _detectedBubblesMap.asStateFlow()
 
+    private val _detectedPanelsMap = MutableStateFlow<Map<Int, List<RectF>>>(emptyMap())
+    private val foregroundDetectingPages = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
     private val _maskedPagesMap = MutableStateFlow<Map<Int, Bitmap>>(emptyMap())
     val maskedPagesMap = _maskedPagesMap.asStateFlow()
 
@@ -1361,8 +1384,8 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val pageCacheBudgetBytes = ReaderBitmapPolicy.displayCacheBytes(Runtime.getRuntime().maxMemory())
     private val fullResCacheBudgetBytes = ReaderBitmapPolicy.fullResCacheBytes(Runtime.getRuntime().maxMemory())
-    private val maskedPageBudgetBytes = (Runtime.getRuntime().maxMemory() / 12L)
-        .coerceIn(6L * 1024L * 1024L, 40L * 1024L * 1024L)
+    private val maskedPageBudgetBytes = (Runtime.getRuntime().maxMemory() / 4L)
+        .coerceIn(48L * 1024L * 1024L, 128L * 1024L * 1024L)
     private val pageBitmapCache = object : LruCache<String, Bitmap>(pageCacheBudgetBytes.toInt()) {
         override fun sizeOf(key: String, value: Bitmap): Int {
             return value.allocationByteCount.coerceAtLeast(1)
@@ -1389,6 +1412,11 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
     private fun evictReaderBitmapCaches() {
         pageBitmapCache.evictAll()
         fullResBitmapCache.evictAll()
+        val keepPage = _currentPageIndex.value
+        _maskedPagesMap.update { current ->
+            val currentBmp = current[keepPage]
+            if (currentBmp != null && !currentBmp.isRecycled) mapOf(keepPage to currentBmp) else emptyMap()
+        }
     }
 
     private fun putBitmapIfFits(cache: LruCache<String, Bitmap>, key: String, bitmap: Bitmap) {
@@ -1447,7 +1475,9 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
             _readerError.value = null
             _translatedPagesMap.value = emptyMap()
             _detectedBubblesMap.value = emptyMap()
+            _detectedPanelsMap.value = emptyMap()
             _maskedPagesMap.value = emptyMap()
+        clearSessionMaskedFiles()
             _currentPageIndex.value = 0
             evictReaderBitmapCaches()
 
@@ -1461,6 +1491,9 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                     _readerPages.value = quick.pages
                     _currentPageIndex.value = 0
                     _readerLoading.value = false
+                    if (_translationActive.value || preferences.autoTranslate.first()) {
+                        toggleLiveTranslation(true)
+                    }
                     return@launch
                 }
                 val dbChapter = chapterDao.getChapterById(chapterId)
@@ -1604,6 +1637,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         _currentPageIndex.value = index
         recordHistory(index)
         prefetchNeighborPages(index, previousIndex)
+        restoreNeighborMaskedPages(index)
         viewModelScope.launch {
             val ch = _activeChapter.value ?: return@launch
             chapterDao.updateReadPage(ch.id, index)
@@ -1615,6 +1649,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefetchJobMap = java.util.concurrent.ConcurrentHashMap<Int, Job>()
     private val translationJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val maskedRestoreJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private var translationSequenceJob: Job? = null
     private var detectionPrefetchJob: Job? = null
     private var ppOcrPrewarmJob: Job? = null
@@ -1624,7 +1659,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val DETECTION_PREFETCH_AHEAD = 6
-        const val TRANSLATION_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+        const val DEFAULT_TRANSLATION_CACHE_TTL_DAYS = 30
     }
 
     @Volatile private var translationPipelineCursor = 0
@@ -1638,12 +1673,13 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         if (ppOcrPrewarmJob?.isActive == true) return
         ppOcrPrewarmJob = viewModelScope.launch(Dispatchers.IO + viewModelExceptionHandler) {
             try {
-                if (preferences.ocrEngine.first().equals("PP-OCRv5", ignoreCase = true)) {
-                    val ready = translationService.prewarmOcrEngine("PP-OCRv5")
+                val activeOcr = preferences.ocrEngine.first()
+                if (translationService.isRegionOcrEngine(activeOcr)) {
+                    val ready = translationService.prewarmOcrEngine(activeOcr)
                     if (ready) {
-                        Log.d("TR", "PP-OCRv5 prewarm tamamlandı")
+                        Log.d("TR", "$activeOcr prewarm tamamlandı")
                     } else {
-                        Log.w("TR", "PP-OCRv5 prewarm tamamlanamadı")
+                        Log.w("TR", "$activeOcr prewarm tamamlanamadı")
                     }
                 }
             } catch (e: CancellationException) {
@@ -1708,21 +1744,42 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                     ) {
                         delay(250)
                     }
+                    // Yield to active foreground translation pages so background prefetch
+                    // never locks ONNX Runtime behind a future page.
+                    var yieldCount = 0
+                    while (readerGeneration.get() == generation &&
+                        _translationActive.value &&
+                        (foregroundDetectingPages.isNotEmpty() ||
+                            (pageIndex != _currentPageIndex.value &&
+                                !_detectedBubblesMap.value.containsKey(_currentPageIndex.value) &&
+                                inProgressPages.contains("$generation:${_currentPageIndex.value}"))) &&
+                        yieldCount < 25
+                    ) {
+                        delay(60)
+                        yieldCount++
+                    }
                     if (readerGeneration.get() != generation || !_translationActive.value) break
                     if (_detectedBubblesMap.value.containsKey(pageIndex)) continue
 
                     val bitmap = getPageBitmap(pageIndex, fullRes = true) ?: getPageBitmap(pageIndex) ?: continue
                     val confThreshold = preferences.confidenceThreshold.first()
-                    val detections: List<BubbleBox> = try {
-                        bubbleDetector.detectBubbles(bitmap, pageIndex, confThreshold)
+                    val output: BubbleDetectionOutput = try {
+                        bubbleDetector.detectBubblesWithPanels(bitmap, pageIndex, confThreshold)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (t: Throwable) {
-                        emptyList()
+                        BubbleDetectionOutput(emptyList(), emptyList())
                     }
                     _detectedBubblesMap.update { current ->
                         if (readerGeneration.get() == generation && !current.containsKey(pageIndex)) {
-                            current + (pageIndex to detections)
+                            current + (pageIndex to output.bubbles)
+                        } else {
+                            current
+                        }
+                    }
+                    _detectedPanelsMap.update { current ->
+                        if (readerGeneration.get() == generation && !current.containsKey(pageIndex)) {
+                            current + (pageIndex to output.panels)
                         } else {
                             current
                         }
@@ -1784,7 +1841,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private val activePageJobs = mutableMapOf<String, Deferred<Bitmap?>>()
+    private val activePageJobs = java.util.concurrent.ConcurrentHashMap<String, Deferred<Bitmap?>>()
     private val pageJobsMutex = Mutex()
 
     private fun pageCacheKey(chapterId: String, index: Int, quality: String, fullRes: Boolean): String {
@@ -1943,7 +2000,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
             throw e
         } catch (e: CloudflareChallengeException) {
             beginCloudflareVerification(e) {
-                _readerPageRetryTick.value += 1
+                _readerPageRetryTick.update { it + 1 }
             }
             null
         } catch (e: Exception) {
@@ -1955,6 +2012,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         _translationActive.value = active
         if (active) {
             prewarmPpOcrIfNeeded()
+            restoreNeighborMaskedPages(_currentPageIndex.value)
             startSequentialTranslation()
         } else {
             detectionPrefetchJob?.cancel()
@@ -1978,6 +2036,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         sequence?.cancel()
         translationJobs.values.toList().forEach { it.cancel() }
         translationJobs.clear()
+        inProgressPages.clear()
         _isTranslationLoading.value = false
     }
 
@@ -2022,52 +2081,140 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         _isTranslationLoading.value = false
     }
 
+    private suspend fun resetActiveChapterTranslationState(
+        clearDetections: Boolean = false,
+        restartIfActive: Boolean = true
+    ) {
+        val currentIdx = _currentPageIndex.value
+        val sequence = translationSequenceJob
+        translationSequenceJob = null
+        sequence?.cancelAndJoin()
+        val oldJobs = translationJobs.values.toList()
+        translationJobs.clear()
+        oldJobs.forEach { it.cancelAndJoin() }
+        inProgressPages.clear()
+        translationPipelineCursor = 0
+        _translatedPagesMap.value = emptyMap()
+        _maskedPagesMap.value = emptyMap()
+        clearSessionMaskedFiles()
+        if (clearDetections) {
+            detectionPrefetchJob?.cancel()
+            detectionPrefetchJob = null
+            _detectedBubblesMap.value = emptyMap()
+            _detectedPanelsMap.value = emptyMap()
+        }
+        _isTranslationLoading.value = false
+
+        if (restartIfActive && _translationActive.value && _activeChapter.value != null) {
+            startSequentialTranslation()
+        }
+    }
+
     fun setTranslationEngine(engine: String) {
         viewModelScope.launch {
             if (preferences.translationEngine.first() == engine) return@launch
-
             preferences.setTranslationEngine(engine)
+            resetActiveChapterTranslationState()
+        }
+    }
 
-            val currentIdx = _currentPageIndex.value
-            val progressKey = "${readerGeneration.get()}:$currentIdx"
-            translationJobs[progressKey]?.let { currentJob ->
-                currentJob.cancelAndJoin()
+    data class GeminiModelsUiState(
+        val models: List<com.example.service.GeminiModelInfo> = emptyList(),
+        val isLoading: Boolean = false,
+        val error: String? = null,
+        val loadedAtMs: Long = 0L,
+        val apiKeyFingerprint: String = ""
+    )
+
+    private val _geminiModelsState = MutableStateFlow(GeminiModelsUiState())
+    val geminiModelsState = _geminiModelsState.asStateFlow()
+
+    fun refreshGeminiModels(force: Boolean = false, apiKeyOverride: String? = null) {
+        viewModelScope.launch {
+            val current = _geminiModelsState.value
+            if (current.isLoading) return@launch
+            val apiKey = apiKeyOverride?.trim()?.takeIf { it.isNotEmpty() }
+                ?: preferences.geminiApiKey.first().trim()
+            if (apiKey.isEmpty()) {
+                _geminiModelsState.value = GeminiModelsUiState(
+                    models = emptyList(),
+                    isLoading = false,
+                    error = "Modelleri listelemek için önce Gemini API anahtarını girin."
+                )
+                return@launch
             }
-
-            _translatedPagesMap.update { it - currentIdx }
-            if (_translationActive.value && _activeChapter.value != null) {
-                translatePageIfNeeded(currentIdx, forceReload = true)
+            val fingerprint = sha1Hex(apiKey).take(16)
+            val now = System.currentTimeMillis()
+            val sameKeyAndFresh = current.apiKeyFingerprint == fingerprint &&
+                current.models.isNotEmpty() &&
+                now - current.loadedAtMs < 5 * 60_000L
+            if (!force && sameKeyAndFresh) {
+                return@launch
+            }
+            _geminiModelsState.value = current.copy(
+                models = if (current.apiKeyFingerprint == fingerprint) current.models else emptyList(),
+                isLoading = true,
+                error = null,
+                apiKeyFingerprint = fingerprint
+            )
+            val result = translationService.fetchAvailableGeminiModels(apiKey)
+            result.onSuccess { list ->
+                _geminiModelsState.value = GeminiModelsUiState(
+                    models = list,
+                    isLoading = false,
+                    error = if (list.isEmpty()) "Uygun çeviri modeli bulunamadı." else null,
+                    loadedAtMs = System.currentTimeMillis(),
+                    apiKeyFingerprint = fingerprint
+                )
+            }.onFailure { err ->
+                _geminiModelsState.value = _geminiModelsState.value.copy(
+                    isLoading = false,
+                    error = err.localizedMessage ?: err.message ?: "Modeller yüklenemedi."
+                )
             }
         }
     }
+
+    fun setGeminiModel(model: String) {
+        val trimmed = model.trim().removePrefix("models/").trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            if (preferences.geminiModel.first() == trimmed) return@launch
+            preferences.setGeminiModel(trimmed)
+            if (preferences.translationEngine.first().equals("Gemini", ignoreCase = true)) {
+                resetActiveChapterTranslationState()
+            }
+        }
+    }
+
+    fun setYoloAiEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            if (preferences.yoloAiEnabled.first() == enabled) return@launch
+            preferences.setYoloAiEnabled(enabled)
+            resetActiveChapterTranslationState(clearDetections = true)
+        }
+    }
+
+    fun setTranslationCacheTtlDays(days: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setTranslationCacheTtlDays(days)
+            if (days > 0) {
+                purgeExpiredTranslationCache()
+            }
+        }
+    }
+
+    fun isPpOcrEnglishModelInstalled(): Boolean =
+        translationService.isPpOcrEnglishModelInstalled()
 
     fun setOcrEngine(engine: String) {
         viewModelScope.launch {
             if (preferences.ocrEngine.first() == engine) return@launch
             preferences.setOcrEngine(engine)
-            if (engine.equals("PP-OCRv5", ignoreCase = true)) {
+            if (translationService.isRegionOcrEngine(engine)) {
                 prewarmPpOcrIfNeeded()
             }
-
-            val currentIdx = _currentPageIndex.value
-            val sequence = translationSequenceJob
-            translationSequenceJob = null
-            sequence?.cancelAndJoin()
-            val oldJobs = translationJobs.values.toList()
-            translationJobs.clear()
-            oldJobs.forEach { it.cancelAndJoin() }
-            inProgressPages.clear()
-            translationPipelineCursor = 0
-            _translatedPagesMap.value = emptyMap()
-            _maskedPagesMap.value = emptyMap()
-            _isTranslationLoading.value = false
-
-            if (_translationActive.value && _activeChapter.value != null) {
-                if (currentIdx in 0 until _readerPages.value.size) {
-                    translatePageIfNeeded(currentIdx, forceReload = true)
-                }
-                startSequentialTranslation()
-            }
+            resetActiveChapterTranslationState()
         }
     }
 
@@ -2077,7 +2224,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
             val previous = preferences.translationTargetLang.first()
             preferences.setTranslationTargetLang(resolved)
             preferences.addRecentTranslationLang(resolved)
-            if (previous != resolved) invalidateCurrentPageTranslation()
+            if (previous != resolved) resetActiveChapterTranslationState()
         }
     }
 
@@ -2093,17 +2240,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
             if (resolved != TranslationLanguages.AUTO) {
                 preferences.addRecentTranslationLang(resolved)
             }
-            if (previous != resolved) invalidateCurrentPageTranslation()
-        }
-    }
-
-    private suspend fun invalidateCurrentPageTranslation() {
-        val currentIdx = _currentPageIndex.value
-        val progressKey = "${readerGeneration.get()}:$currentIdx"
-        translationJobs[progressKey]?.cancelAndJoin()
-        _translatedPagesMap.update { it - currentIdx }
-        if (_translationActive.value && _activeChapter.value != null) {
-            translatePageIfNeeded(currentIdx, forceReload = true)
+            if (previous != resolved) resetActiveChapterTranslationState()
         }
     }
 
@@ -2125,11 +2262,8 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         translationCacheDao.statsBySource()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private fun isCacheableSource(chapterId: String, sourceName: String): Boolean {
-        if (chapterId.startsWith("webquick_") || chapterId.startsWith("webch_")) return false
-        if (sourceName.startsWith("Web: ")) return false
-        return true
-    }
+    private fun isCacheableSource(chapterId: String, sourceName: String): Boolean =
+        chapterId.isNotBlank() && sourceName.isNotBlank()
 
     fun clearTranslationCache(sourceName: String?) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -2141,10 +2275,31 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (sourceName == null) translationCacheDao.deleteAll()
                 else translationCacheDao.deleteBySource(sourceName)
+                val affectsActive = sourceName == null || _readerManga.value?.sourceName == sourceName
+                if (affectsActive) {
+                    withContext(Dispatchers.Main) {
+                        resetActiveChapterTranslationState(restartIfActive = true)
+                    }
+                }
                 Log.d("TR", "Çeviri önbelleği temizlendi: ${sourceName ?: "TÜMÜ"} (${paths.size} sayfa)")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 Log.w("TR", "Çeviri önbelleği temizlenemedi: ${t.message}")
+            }
+        }
+    }
+
+    private suspend fun clearTranslationCacheForChapters(chapterIds: Collection<String>) {
+        if (chapterIds.isEmpty()) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            for (chapterId in chapterIds.distinct()) {
+                if (chapterId.isBlank()) continue
+                val paths = runCatching { translationCacheDao.pathsByChapterPrefix(chapterId) }
+                    .getOrDefault(emptyList())
+                for (path in paths) {
+                    runCatching { File(path).delete() }
+                }
+                runCatching { translationCacheDao.deleteByChapterPrefix(chapterId) }
             }
         }
     }
@@ -2165,13 +2320,27 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Çeviri önbelleği dil bazlı ayrılır: aynı sayfa farklı hedef dillerde ayrı saklanır. */
+    /** Çeviri önbelleği dil, OCR motoru, çeviri motoru/modeli ve balon algılama ayarına göre ayrılır. */
     private suspend fun translationCacheId(chapterId: String): Pair<String, String> {
         val target = preferences.translationTargetLang.first()
         val ocrEngine = preferences.ocrEngine.first()
+        val translationEngine = preferences.translationEngine.first()
+        val engineKey = if (translationEngine.equals("Gemini", ignoreCase = true)) {
+            val geminiModel = preferences.geminiModel.first().trim().ifEmpty { "default" }
+            "Gemini:$geminiModel"
+        } else {
+            translationEngine
+        }
+        val yoloSuffix = if (preferences.yoloAiEnabled.first()) "" else "|nodet"
         val sourceDisplay = resolveSourceDisplayForCache()
         val sourceCode = TranslationLanguages.codeForDisplayName(sourceDisplay) ?: "en"
-        return "$chapterId|$sourceCode>$target|$ocrEngine" to target
+        return "$chapterId|$sourceCode>$target|$ocrEngine|$engineKey$yoloSuffix" to target
+    }
+
+    private suspend fun activeTranslationCacheTtlMs(): Long? {
+        val days = preferences.translationCacheTtlDays.first()
+        if (days <= 0) return null
+        return days.toLong() * 24L * 60L * 60L * 1000L
     }
 
     private suspend fun loadCachedTranslation(pageIdx: Int, generation: Long): Boolean {
@@ -2183,37 +2352,42 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         val row = withContext(Dispatchers.IO) {
             translationCacheDao.getCachedPage(cacheId, pageIdx)
         } ?: return false
-        if (System.currentTimeMillis() - row.createdAt > TRANSLATION_CACHE_TTL_MS) {
-            // Bir günden eski çeviri önbelleği geçersiz: kaydı ve görseli temizle, yeniden çevrilsin
-            withContext(Dispatchers.IO) {
+        val ttlMs = activeTranslationCacheTtlMs()
+        if (ttlMs != null && System.currentTimeMillis() - row.createdAt > ttlMs) {
+            withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { File(row.maskedPath).delete() }
                 runCatching { translationCacheDao.deletePage(cacheId, pageIdx) }
             }
             return false
         }
-        if (row.pageUrl != pageUrl) return false
+        if (!TranslationCacheUrlMatcher.matches(row.pageUrl, pageUrl)) return false
         val file = File(row.maskedPath)
         if (!file.exists()) {
-            withContext(Dispatchers.IO) {
+            withContext(NonCancellable + Dispatchers.IO) {
                 translationCacheDao.deletePage(cacheId, pageIdx)
             }
             return false
         }
         val cachedBlocks = withContext(Dispatchers.IO) {
-            runCatching { TranslationCacheCodec.deserializeBlocks(row.blocksJson) }
-                .getOrDefault(emptyList())
-        }
-        if (cachedBlocks.isEmpty()) return false
+            runCatching {
+                org.json.JSONArray(row.blocksJson)
+                TranslationCacheCodec.deserializeBlocks(row.blocksJson)
+            }.getOrNull()
+        } ?: return false
         val loadedBitmap = withContext(Dispatchers.IO) {
             runCatching { BitmapFactory.decodeFile(row.maskedPath) }.getOrNull()
         }
         if (loadedBitmap == null) {
-            withContext(Dispatchers.IO) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { file.delete() }
                 translationCacheDao.deletePage(cacheId, pageIdx)
             }
             return false
         }
-        if (readerGeneration.get() != generation) return false
+        if (readerGeneration.get() != generation) {
+            if (!loadedBitmap.isRecycled) loadedBitmap.recycle()
+            return false
+        }
 
         // Sonradan yapılan düzeltmeleri önbellekteki metinlere de uygula.
         val blocks = cachedBlocks.map { block ->
@@ -2229,29 +2403,74 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         _translatedPagesMap.update { current ->
             if (readerGeneration.get() != generation) current else current + (pageIdx to blocks)
         }
+        val reconstructedBubbles = blocks.filter { it.isBubble && !it.bubbleBox.isEmpty }.mapIndexed { idx, block ->
+            val bmpW = loadedBitmap.width.toFloat().coerceAtLeast(1f)
+            val bmpH = loadedBitmap.height.toFloat().coerceAtLeast(1f)
+            BubbleBox(
+                id = idx + 1,
+                bounds = RectF(
+                    block.bubbleBox.left / bmpW,
+                    block.bubbleBox.top / bmpH,
+                    block.bubbleBox.right / bmpW,
+                    block.bubbleBox.bottom / bmpH
+                ),
+                confidence = 1.0f,
+                label = "bubble",
+                originalText = block.originalText,
+                translatedText = block.translatedText,
+                contourProfile = block.contourProfile
+            )
+        }
+        if (reconstructedBubbles.isNotEmpty()) {
+            _detectedBubblesMap.update { current ->
+                if (!current.containsKey(pageIdx)) current + (pageIdx to reconstructedBubbles) else current
+            }
+        }
         storeMaskedPage(pageIdx, loadedBitmap, generation)
+        // LRU / kayan TTL: yakın zamanda okunan sayfalar bütçe budamasında korunur.
+        withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { translationCacheDao.touchPage(cacheId, pageIdx, System.currentTimeMillis()) }
+        }
         Log.d("TR", "Sayfa $pageIdx önbellekten yüklendi ($cacheId)")
         return true
     }
 
-    private suspend fun persistTranslatedPage(pageIdx: Int, blocks: List<TextBlockObj>, masked: Bitmap) {
-        val chapterId = _activeChapter.value?.id ?: return
-        val sourceName = _readerManga.value?.sourceName ?: return
+    private suspend fun persistTranslatedPage(
+        pageIdx: Int,
+        blocks: List<TextBlockObj>,
+        masked: Bitmap,
+        chapterId: String? = _activeChapter.value?.id,
+        sourceName: String? = _readerManga.value?.sourceName,
+        pageUrl: String? = _readerPages.value.getOrNull(pageIdx)
+    ) {
+        if (chapterId.isNullOrBlank() || sourceName.isNullOrBlank() || pageUrl.isNullOrBlank()) return
         if (!isCacheableSource(chapterId, sourceName)) return
-        val pageUrl = _readerPages.value.getOrNull(pageIdx) ?: return
         val (cacheId, _) = translationCacheId(chapterId)
-        withContext(Dispatchers.IO) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (masked.isRecycled) return@withContext
+            val dir = File(context.filesDir, "translation_cache").apply { mkdirs() }
+            val file = File(dir, sha1Hex(cacheId).take(16) + "_" + pageIdx + ".webp")
+            val tmpFile = File(dir, sha1Hex(cacheId).take(16) + "_" + pageIdx + ".webp.tmp")
             try {
-                val dir = File(context.filesDir, "translation_cache").apply { mkdirs() }
-                val file = File(dir, sha1Hex(cacheId).take(16) + "_" + pageIdx + ".webp")
-                FileOutputStream(file).use { out ->
+                val compressed = FileOutputStream(tmpFile).use { out ->
                     masked.compress(translationCacheFormat(), 80, out)
+                }
+                if (!compressed || tmpFile.length() <= 0L) {
+                    tmpFile.delete()
+                    return@withContext
+                }
+                if (file.exists() && !file.delete()) {
+                    tmpFile.copyTo(file, overwrite = true)
+                    tmpFile.delete()
+                } else if (!tmpFile.renameTo(file)) {
+                    tmpFile.copyTo(file, overwrite = true)
+                    tmpFile.delete()
                 }
                 translationCacheDao.put(
                     TranslatedPageCacheEntity(
                         chapterId = cacheId,
                         pageIndex = pageIdx,
-                        pageUrl = pageUrl,
+                        pageUrl = TranslationCacheUrlMatcher.sanitizeForStorage(pageUrl),
                         sourceName = sourceName,
                         blocksJson = TranslationCacheCodec.serializeBlocks(blocks),
                         maskedPath = file.absolutePath,
@@ -2261,6 +2480,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 pruneTranslationCache()
             } catch (t: Throwable) {
+                runCatching { tmpFile.delete() }
                 if (t is CancellationException) throw t
                 Log.w("TR", "Çeviri önbelleği yazılamadı: ${t.message}")
             }
@@ -2284,20 +2504,21 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         Log.d("TR", "Çeviri önbelleği budandı, kalan: ${total / 1048576} MB")
     }
 
-    /** Bir günden eski tüm çeviri önbelleği kayıtlarını ve görsellerini siler. */
+    /** Süresi dolan çeviri önbelleği kayıtlarını ve görsellerini siler (0 = süresiz). */
     private suspend fun purgeExpiredTranslationCache() {
-        val cutoff = System.currentTimeMillis() - TRANSLATION_CACHE_TTL_MS
+        val ttlMs = activeTranslationCacheTtlMs() ?: return
+        val cutoff = System.currentTimeMillis() - ttlMs
         val expired = withContext(Dispatchers.IO) {
             runCatching { translationCacheDao.expired(cutoff) }.getOrDefault(emptyList())
         }
         if (expired.isEmpty()) return
-        withContext(Dispatchers.IO) {
+        withContext(NonCancellable + Dispatchers.IO) {
             for (row in expired) {
                 runCatching { File(row.maskedPath).delete() }
             }
             runCatching { translationCacheDao.deleteExpired(cutoff) }
         }
-        Log.d("TR", "Çeviri önbelleğinden ${expired.size} eski sayfa silindi (24 saat sınırı)")
+        Log.d("TR", "Çeviri önbelleğinden ${expired.size} eski sayfa silindi")
     }
 
     private fun translationCacheFormat(): Bitmap.CompressFormat =
@@ -2313,8 +2534,10 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 var processed = 0
                 var converted = 0
+                val failedKeys = HashSet<Pair<String, Int>>()
                 while (processed < maxPerLaunch) {
                     val batch = translationCacheDao.cachedPagesBySuffix(".jpg", 60)
+                        .filter { (it.chapterId to it.pageIndex) !in failedKeys }
                     if (batch.isEmpty()) break
                     for (row in batch) {
                         if (processed >= maxPerLaunch) break
@@ -2330,7 +2553,8 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                             translationCacheDao.deletePage(row.chapterId, row.pageIndex)
                             continue
                         }
-                        val tmp = File(file.parentFile, file.name + ".webp.tmp")
+                        val webpFile = File(file.parentFile, file.nameWithoutExtension + ".webp")
+                        val tmp = File(file.parentFile, file.nameWithoutExtension + ".webp.tmp")
                         val ok = runCatching {
                             FileOutputStream(tmp).use { out ->
                                 bitmap.compress(translationCacheFormat(), 80, out)
@@ -2338,10 +2562,19 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                             tmp.length() > 0
                         }.getOrDefault(false)
                         bitmap.recycle()
-                        if (ok && tmp.renameTo(file)) {
-                            translationCacheDao.updateByteSize(row.chapterId, row.pageIndex, file.length())
+                        if (ok && (!webpFile.exists() || webpFile.delete()) && tmp.renameTo(webpFile)) {
+                            translationCacheDao.updateMaskedPathAndSize(
+                                row.chapterId,
+                                row.pageIndex,
+                                webpFile.absolutePath,
+                                webpFile.length()
+                            )
+                            if (file.absolutePath != webpFile.absolutePath) {
+                                runCatching { file.delete() }
+                            }
                             converted++
                         } else {
+                            failedKeys.add(row.chapterId to row.pageIndex)
                             runCatching { tmp.delete() }
                         }
                     }
@@ -2356,17 +2589,155 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val sessionMaskedDir: File
+        get() = File(context.cacheDir, "session_masked")
+
+    private fun sessionMaskedFile(generation: Long, pageIdx: Int): File =
+        File(sessionMaskedDir, "${generation}_${pageIdx}.webp")
+
+    private fun clearSessionMaskedFiles(keepGeneration: Long? = null) {
+        maskedRestoreJobs.values.toList().forEach { it.cancel() }
+        maskedRestoreJobs.clear()
+        val keepPrefix = keepGeneration?.let { "${it}_" }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching {
+                val dir = sessionMaskedDir
+                if (!dir.exists()) return@runCatching
+                dir.listFiles()?.forEach { file ->
+                    if (keepPrefix == null || !file.name.startsWith(keepPrefix)) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun saveSessionMaskedPage(generation: Long, pageIdx: Int, masked: Bitmap) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (masked.isRecycled || readerGeneration.get() != generation) return@withContext
+            val dir = sessionMaskedDir.apply { mkdirs() }
+            val file = File(dir, "${generation}_${pageIdx}.webp")
+            val tmpFile = File(dir, "${generation}_${pageIdx}.webp.tmp")
+            try {
+                val compressed = FileOutputStream(tmpFile).use { out ->
+                    masked.compress(translationCacheFormat(), 85, out)
+                }
+                if (!compressed || tmpFile.length() <= 0L) {
+                    tmpFile.delete()
+                    return@withContext
+                }
+                if (file.exists() && !file.delete()) {
+                    tmpFile.copyTo(file, overwrite = true)
+                    tmpFile.delete()
+                } else if (!tmpFile.renameTo(file)) {
+                    tmpFile.copyTo(file, overwrite = true)
+                    tmpFile.delete()
+                }
+            } catch (t: Throwable) {
+                runCatching { tmpFile.delete() }
+                Log.w("TR", "Oturum maskesi yazılamadı sayfa=$pageIdx: ${t.message}")
+            }
+        }
+    }
+
+    private fun restoreNeighborMaskedPages(centerIndex: Int) {
+        if (!_translationActive.value) return
+        val pages = _readerPages.value
+        for (i in (centerIndex - 2)..(centerIndex + 2)) {
+            if (i in pages.indices) {
+                ensureMaskedPageLoaded(i)
+            }
+        }
+    }
+
+    /**
+     * Bellek bütçesi yüzünden RAM'den düşen maskelenmiş sayfaları kullanıcı geri kaydırdığında
+     * diskteki WEBP önbelleğinden (~15ms) anında geri yükler; böylece 2. ziyarette balonlar
+     * ve AOT temizlemeleri asla düz dikdörtgen fallback'e düşmez.
+     */
+    fun ensureMaskedPageLoaded(pageIdx: Int) {
+        if (!_translationActive.value) return
+        val existing = _maskedPagesMap.value[pageIdx]
+        if (existing != null && !existing.isRecycled) return
+        val blocks = _translatedPagesMap.value[pageIdx]
+        if (blocks.isNullOrEmpty()) return
+        val generation = readerGeneration.get()
+        val key = "$generation:$pageIdx"
+        if (inProgressPages.contains(key)) return
+        if (maskedRestoreJobs[key]?.isActive == true) return
+
+        val chapterId = _activeChapter.value?.id
+        val sourceName = _readerManga.value?.sourceName
+        val pageUrl = _readerPages.value.getOrNull(pageIdx)
+
+        val job = viewModelScope.launch(Dispatchers.IO + viewModelExceptionHandler) {
+            try {
+                if (readerGeneration.get() != generation || !_translationActive.value) return@launch
+                if (_maskedPagesMap.value[pageIdx]?.let { !it.isRecycled } == true) return@launch
+
+                // 1) Önce oturum-içi geçici WEBP yedeğinden dene (sıfır DB sorgusu, lokal kaynakları da kapsar)
+                val sessionFile = sessionMaskedFile(generation, pageIdx)
+                var decoded: Bitmap? = if (sessionFile.exists()) {
+                    runCatching { BitmapFactory.decodeFile(sessionFile.absolutePath) }.getOrNull()
+                } else {
+                    null
+                }
+
+                // 2) Yoksa kalıcı translation_cache WEBP dosyasından yükle
+                if (decoded == null &&
+                    !chapterId.isNullOrBlank() &&
+                    !sourceName.isNullOrBlank() &&
+                    !pageUrl.isNullOrBlank() &&
+                    isCacheableSource(chapterId, sourceName)
+                ) {
+                    val (cacheId, _) = translationCacheId(chapterId)
+                    val row = runCatching { translationCacheDao.getCachedPage(cacheId, pageIdx) }.getOrNull()
+                    if (row != null && TranslationCacheUrlMatcher.matches(row.pageUrl, pageUrl)) {
+                        val cacheFile = File(row.maskedPath)
+                        if (cacheFile.exists()) {
+                            decoded = runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
+                        }
+                    }
+                }
+
+                if (decoded != null) {
+                    if (readerGeneration.get() != generation) {
+                        if (!decoded.isRecycled) decoded.recycle()
+                        return@launch
+                    }
+                    storeMaskedPage(pageIdx, decoded, generation)
+                    Log.d("TR", "Sayfa $pageIdx maskesi diskten anında geri yüklendi")
+                } else if (readerGeneration.get() == generation && _translationActive.value) {
+                    // 3) Diskte de yoksa (ör. önbellek temizlendiyse) kendini onar
+                    translatePageIfNeeded(pageIdx)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w("TR", "Maske geri yükleme hatası sayfa=$pageIdx: ${t.message}")
+            } finally {
+                if (maskedRestoreJobs[key] === coroutineContext[Job]) {
+                    maskedRestoreJobs.remove(key)
+                }
+            }
+        }
+        maskedRestoreJobs[key] = job
+    }
+
     private fun storeMaskedPage(pageIdx: Int, bitmap: Bitmap, generation: Long) {
         _maskedPagesMap.update { current ->
             if (readerGeneration.get() != generation) current else {
+                val anchorIdx = _currentPageIndex.value
                 val next = linkedMapOf<Int, Bitmap>()
                 var retainedBytes = 0L
                 val candidates = (current + (pageIdx to bitmap)).entries
-                    .sortedBy { kotlin.math.abs(it.key - pageIdx) }
+                    .sortedBy { kotlin.math.abs(it.key - anchorIdx) }
                 for ((index, candidate) in candidates) {
-                    if (kotlin.math.abs(index - pageIdx) > 2) continue
+                    if (candidate.isRecycled) continue
+                    if (kotlin.math.abs(index - anchorIdx) > 6 && index != pageIdx) continue
                     val bytes = candidate.allocationByteCount.toLong()
-                    if (index == pageIdx || retainedBytes + bytes <= maskedPageBudgetBytes) {
+                    val isNearVisible = kotlin.math.abs(index - anchorIdx) <= 1
+                    if (isNearVisible || index == pageIdx || retainedBytes + bytes <= maskedPageBudgetBytes) {
                         next[index] = candidate
                         retainedBytes += bytes
                     }
@@ -2416,12 +2787,13 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildBubbleOcrRegions(bubbles: List<BubbleBox>, width: Int, height: Int): List<Rect> {
         if (bubbles.isEmpty() || width <= 0 || height <= 0) return emptyList()
 
+        val nonPanelBubbles = bubbles.filterNot { it.label.equals("panel", ignoreCase = true) }
         val balloonLabels = setOf("bubble", "balloon")
-        val textLabels = setOf("text_bubble", "dialogue_text", "text")
-        val balloonRects = bubbles.filter { it.label in balloonLabels }
+        val textLabels = setOf("text_bubble", "dialogue_text", "text", "text_free")
+        val balloonRects = nonPanelBubbles.filter { it.label in balloonLabels }
             .map { it.toPixelRect(width, height) }
             .filter { !it.isEmpty }
-        val textRects = bubbles.filter { it.label in textLabels }
+        val textRects = nonPanelBubbles.filter { it.label in textLabels }
             .map { it.toPixelRect(width, height) }
             .filter { !it.isEmpty }
 
@@ -2443,12 +2815,13 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildPpOcrV5Regions(bubbles: List<BubbleBox>, width: Int, height: Int): List<Rect> {
         if (bubbles.isEmpty() || width <= 0 || height <= 0) return emptyList()
 
-        val textLabels = setOf("text_bubble", "dialogue_text", "text")
+        val nonPanelBubbles = bubbles.filterNot { it.label.equals("panel", ignoreCase = true) }
+        val textLabels = setOf("text_bubble", "dialogue_text", "text", "text_free")
         val balloonLabels = setOf("bubble", "balloon")
-        val textRects = bubbles.filter { it.label in textLabels }
+        val textRects = nonPanelBubbles.filter { it.label in textLabels }
             .map { it.toPixelRect(width, height) }
             .filter { !it.isEmpty }
-        val balloonRects = bubbles.filter { it.label in balloonLabels }
+        val balloonRects = nonPanelBubbles.filter { it.label in balloonLabels }
             .map { it.toPixelRect(width, height) }
             .filter { !it.isEmpty }
 
@@ -2475,7 +2848,10 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         Log.d("TR", "translatePageIfNeeded çağrıldı: sayfa=$pageIdx, forceReload=$forceReload")
         val generation = readerGeneration.get()
         val progressKey = "$generation:$pageIdx"
-        if (!forceReload && _translatedPagesMap.value.containsKey(pageIdx)) {
+        val cachedBlocksInRam = _translatedPagesMap.value[pageIdx]
+        val hasCompleteRamEntry = cachedBlocksInRam != null &&
+            (cachedBlocksInRam.isEmpty() || _maskedPagesMap.value.containsKey(pageIdx))
+        if (!forceReload && hasCompleteRamEntry) {
             Log.d("TR", "Sayfa $pageIdx zaten çevrili, işlem atlandı")
             return
         }
@@ -2483,6 +2859,9 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
             Log.d("TR", "Sayfa $pageIdx şu an zaten işleniyor (inProgressPages).")
             return
         }
+        val snapshotChapterId = _activeChapter.value?.id
+        val snapshotSourceName = _readerManga.value?.sourceName
+        val snapshotPageUrl = _readerPages.value.getOrNull(pageIdx)
         val translationJob = viewModelScope.launch(
             Dispatchers.Default + viewModelExceptionHandler,
             start = CoroutineStart.LAZY
@@ -2516,20 +2895,28 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                 // karşılığı yoktur. PP-OCRv5 bu sayfaları Japonca varsayarak
                 // dikey metin segmentasyonunu çalıştırır; gerçek dil OCR
                 // sonrasında detectRealLanguage ile düzeltilir.
+                val isPpOcrEnglish = translationService.isPpOcrEnglishEngine(ocrEngine)
+                val isPpOcrAny = translationService.isRegionOcrEngine(ocrEngine)
                 val localUnknownOrigin = originLang.equals("Yerel", ignoreCase = true) ||
                     originLang.equals("Bilinmiyor", ignoreCase = true)
                 val ppOriginLang = when {
+                    isPpOcrEnglish && (originCode == "en" || localUnknownOrigin) -> "İngilizce"
+                    isPpOcrEnglish -> null
                     originCode == "en" || originCode == "ja" -> originLang
                     localUnknownOrigin -> "Japonca"
                     else -> null
                 }
-                if (ocrEngine.equals("PP-OCRv5", ignoreCase = true)) {
-                    if (originCode == "zh" || originCode == "ko") {
+                if (isPpOcrAny) {
+                    if (isPpOcrEnglish && ppOriginLang == null) {
+                        emitTranslationNotice("PP-OCRv5 EN yalnızca İngilizce kaynakları destekler.")
+                        return@launch
+                    }
+                    if (!isPpOcrEnglish && (originCode == "zh" || originCode == "ko")) {
                         Log.d("TR", "PP-OCRv5: $originLang kaynağı sessizce atlandı (sayfa=$pageIdx)")
                         return@launch
                     }
                     if (ppOriginLang == null) {
-                        emitTranslationNotice("PP-OCRv5 yalnızca İngilizce ve Japonca kaynakları destekler.")
+                        emitTranslationNotice("$ocrEngine yalnızca İngilizce ve Japonca kaynakları destekler.")
                         return@launch
                     }
                 }
@@ -2548,28 +2935,53 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
 
                     // 1. YOLO açıksa balon/metin kutularını önce topla: bölge OCR
                     // bu kutuların içinde çalışır, tüm sayfa taranmaz.
-                    val yoloBubbles = if (yoloEnabled) {
+                    val detectionOutput = if (yoloEnabled) {
                         val prefetchedBubbles = _detectedBubblesMap.value[pageIdx]
                         if (prefetchedBubbles != null) {
                             Log.d("TR", "Sayfa $pageIdx balon tespiti ön-taramadan alındı (${prefetchedBubbles.size} kutu)")
-                            prefetchedBubbles
+                            BubbleDetectionOutput(
+                                bubbles = prefetchedBubbles,
+                                panels = _detectedPanelsMap.value[pageIdx].orEmpty()
+                            )
                         } else {
+                            foregroundDetectingPages.add(pageIdx)
                             try {
-                                bubbleDetector.detectBubbles(bitmap, pageIdx, confThreshold)
+                                bubbleDetector.detectBubblesWithPanels(bitmap, pageIdx, confThreshold).also { output ->
+                                    _detectedPanelsMap.update { current ->
+                                        if (readerGeneration.get() == generation) current + (pageIdx to output.panels) else current
+                                    }
+                                }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (t: Throwable) {
-                                emptyList()
+                                BubbleDetectionOutput(emptyList(), emptyList())
+                            } finally {
+                                foregroundDetectingPages.remove(pageIdx)
                             }
                         }
-                    } else emptyList()
+                    } else BubbleDetectionOutput(emptyList(), emptyList())
+                    val yoloBubbles = detectionOutput.bubbles
+                    val pagePanels = detectionOutput.panels.mapNotNull { norm ->
+                        val left = (norm.left * bmpW).toInt().coerceIn(0, bitmap.width - 1)
+                        val top = (norm.top * bmpH).toInt().coerceIn(0, bitmap.height - 1)
+                        val right = (norm.right * bmpW).toInt().coerceIn(left + 1, bitmap.width)
+                        val bottom = (norm.bottom * bmpH).toInt().coerceIn(top + 1, bitmap.height)
+                        Rect(left, top, right, bottom).takeIf { !it.isEmpty }
+                    }
                     val timingAfterDetect = System.currentTimeMillis()
 
                     // 2. Bölge OCR: yalnızca balon kutuları okunur. Balon dışı
                     // (text_free) yazılar şimdilik çevrilmez ve maskelenmez.
                     val regionMode = yoloEnabled && bubbleDetector.isAiModelReady()
+                    val sfxBoxes = if (yoloBubbles.isNotEmpty()) {
+                        yoloBubbles.filter {
+                            it.label in setOf("onomatopoeia_text", "sfx")
+                        }.map { it.toPixelRect(bmpW.toInt(), bmpH.toInt()) }
+                    } else {
+                        emptyList()
+                    }
                     val bubbleOcrRegions = if (regionMode) {
-                        if (ocrEngine.equals("PP-OCRv5", ignoreCase = true)) {
+                        if (isPpOcrAny) {
                             buildPpOcrV5Regions(yoloBubbles, bitmap.width, bitmap.height)
                         } else {
                             buildBubbleOcrRegions(yoloBubbles, bitmap.width, bitmap.height)
@@ -2577,23 +2989,28 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         emptyList()
                     }
-                    if (ocrEngine.equals("PP-OCRv5", ignoreCase = true) && !regionMode) {
-                        Log.w("TR", "PP-OCRv5 requires RT-DETR regions; page=$pageIdx skipped")
-                        emitTranslationNotice("PP-OCRv5 için RT-DETR açık olmalı; tüm sayfa OCR'ı desteklenmiyor.")
+                    if (isPpOcrAny && !regionMode) {
+                        Log.w("TR", "$ocrEngine requires RT-DETR regions; page=$pageIdx skipped")
+                        emitTranslationNotice("$ocrEngine için RT-DETR açık olmalı; tüm sayfa OCR'ı desteklenmiyor.")
+                        return@launch
+                    }
+                    if (isPpOcrEnglish && !translationService.isOcrEngineAvailable(ocrEngine)) {
+                        emitTranslationNotice("en_PP-OCRv5_mobile_rec.onnx bulunamadı. Dosyayı assets/models/ klasörüne ekleyin.")
                         return@launch
                     }
 
                     var ocrTimeoutMs = 120000L
                     val ocrResult: List<TranslationService.RectAndText>? = if (regionMode) {
-                        if (bubbleOcrRegions.isEmpty()) {
-                            Log.d("TR", "Bölge OCR: sayfa=$pageIdx için balon kutusu yok; metin yok sayılıyor")
+                        var primaryTimedOut = false
+                        val primaryBlocks: List<TranslationService.RectAndText> = if (bubbleOcrRegions.isEmpty()) {
+                            Log.d("TR", "Bölge OCR: sayfa=$pageIdx için balon kutusu yok; kurtarma taramasına geçiliyor")
                             emptyList()
                         } else {
                             val regionArea = bubbleOcrRegions.sumOf { it.width().toLong() * it.height() }
                             val pageArea = (bitmap.width.toLong() * bitmap.height).coerceAtLeast(1L)
                             ocrTimeoutMs = (6000L + bubbleOcrRegions.size * 2000L).coerceAtMost(120000L)
                             Log.d("TR", "Bölge OCR başladı: sayfa=$pageIdx, ${bubbleOcrRegions.size} bölge (sayfa alanının %${regionArea * 100 / pageArea}'si)")
-                            ocrExecutionMutex.withLock {
+                            val regionResult = ocrExecutionMutex.withLock {
                                 withTimeoutOrNull(ocrTimeoutMs) {
                                     translationService.performRegionOcr(
                                         bitmap,
@@ -2603,6 +3020,50 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                     )
                                 }
                             }
+                            if (regionResult == null) {
+                                primaryTimedOut = true
+                                emptyList()
+                            } else {
+                                regionResult
+                            }
+                        }
+                        if (primaryTimedOut) {
+                            null
+                        } else if (FallbackBubbleSupport.shouldRunFallbackLineScan(
+                                isPpOcrAny = isPpOcrAny,
+                                regionCount = bubbleOcrRegions.size,
+                                primaryBlockCount = primaryBlocks.size
+                            )
+                        ) {
+                            val fallbackTimeoutMs = (20000L + ((bitmap.height / 1400).coerceAtLeast(1) * 10000L))
+                                .coerceAtMost(120000L)
+                            val fallbackBlocks = ocrExecutionMutex.withLock {
+                                withTimeoutOrNull(fallbackTimeoutMs) {
+                                    translationService.performFallbackLineScanAndOcr(
+                                        bitmap = bitmap,
+                                        existingBubbleRects = bubbleOcrRegions,
+                                        excludeSfx = sfxBoxes,
+                                        originLanguage = ppOriginLang ?: originLang,
+                                        ocrEngine = ocrEngine
+                                    )
+                                }
+                            }
+                            if (fallbackBlocks == null) {
+                                Log.w("TR", "Fallback satır OCR zaman aşımına uğradı: sayfa=$pageIdx, süre=${fallbackTimeoutMs}ms")
+                                if (bubbleOcrRegions.isEmpty()) {
+                                    ocrTimeoutMs = fallbackTimeoutMs
+                                    null
+                                } else {
+                                    primaryBlocks
+                                }
+                            } else {
+                                if (fallbackBlocks.isNotEmpty()) {
+                                    Log.d("TR", "Fallback satır taraması ${fallbackBlocks.size} ek blok buldu (sayfa=$pageIdx)")
+                                }
+                                FallbackBubbleSupport.mergeOcrBlocksWithFallback(primaryBlocks, fallbackBlocks)
+                            }
+                        } else {
+                            primaryBlocks
                         }
                     } else {
                         Log.d("TR", "OCR başladı: sayfa=$pageIdx")
@@ -2631,20 +3092,20 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                         _translatedPagesMap.update { current ->
                             if (readerGeneration.get() == generation) current + (pageIdx to emptyList()) else current
                         }
+                        persistTranslatedPage(
+                            pageIdx = pageIdx,
+                            blocks = emptyList(),
+                            masked = bitmap,
+                            chapterId = snapshotChapterId,
+                            sourceName = snapshotSourceName,
+                            pageUrl = snapshotPageUrl
+                        )
                         return@launch
                     }
 
                     val finalBlocks = mutableListOf<TextBlockObj>()
                     var translationCanBeCached = false
 
-                    data class BubbleCandidate(
-                        val targetBox: Rect,
-                        val text: String,
-                        val textRect: Rect,
-                        val isBubble: Boolean,
-                        val isDark: Boolean,
-                        val bubbleBounds: Rect = targetBox
-                    )
                     val candidates = mutableListOf<BubbleCandidate>()
                     // Modelin ham text_free/onomatopeya kutuları. Bunlar yalnızca
                     // maskeleme kapsamını genişletmek için kullanılır; balonun
@@ -2652,248 +3113,108 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                     val pageAuxBoxes = mutableListOf<Rect>()
 
                     // Safety net: when OCR splits one balloon into several blocks,
-                    // join vertically adjacent fragments that share the same balloon
-                    // so they are translated as a single unit.
-                    fun mergeSameBubbleFragments(input: List<BubbleCandidate>): List<BubbleCandidate> {
-                        if (input.size <= 1) return input
-                        fun areaOf(r: Rect): Long = r.width().toLong() * r.height().toLong()
-                        fun sameBalloon(a: Rect, b: Rect): Boolean {
-                            if (a.isEmpty || b.isEmpty) return false
-                            if (a == b) return true
-                            val interW = (minOf(a.right, b.right) - maxOf(a.left, b.left)).coerceAtLeast(0)
-                            val interH = (minOf(a.bottom, b.bottom) - maxOf(a.top, b.top)).coerceAtLeast(0)
-                            val inter = interW.toLong() * interH
-                            val areaA = areaOf(a)
-                            val areaB = areaOf(b)
-                            val maxArea = maxOf(areaA, areaB).coerceAtLeast(1L)
-                            val unionArea = (areaA + areaB - inter).coerceAtLeast(1L)
-                            val iou = inter.toFloat() / unionArea
-                            return iou >= 0.55f || inter.toFloat() / maxArea >= 0.85f
-                        }
-                        val verticalCjkMode = (ppOriginLang ?: originLang).equals("Japonca", ignoreCase = true) &&
-                            input.count { it.textRect.height() > it.textRect.width() * 1.3f } * 2 >= input.size
-                        fun tryMerge(a: BubbleCandidate, b: BubbleCandidate): BubbleCandidate? {
-                            if (!sameBalloon(a.bubbleBounds, b.bubbleBounds)) return null
-                            val lineHeight = minOf(a.textRect.height(), b.textRect.height())
-                                .coerceAtLeast(1).toFloat()
-
-                            fun buildMerged(
-                                first: BubbleCandidate,
-                                second: BubbleCandidate,
-                                joinedText: String
-                            ): BubbleCandidate = BubbleCandidate(
-                                targetBox = Rect(
-                                    minOf(first.targetBox.left, second.targetBox.left),
-                                    minOf(first.targetBox.top, second.targetBox.top),
-                                    maxOf(first.targetBox.right, second.targetBox.right),
-                                    maxOf(first.targetBox.bottom, second.targetBox.bottom)
-                                ),
-                                text = joinedText,
-                                textRect = Rect(
-                                    minOf(first.textRect.left, second.textRect.left),
-                                    minOf(first.textRect.top, second.textRect.top),
-                                    maxOf(first.textRect.right, second.textRect.right),
-                                    maxOf(first.textRect.bottom, second.textRect.bottom)
-                                ),
-                                isBubble = first.isBubble || second.isBubble,
-                                isDark = first.isDark,
-                                bubbleBounds = if (areaOf(first.bubbleBounds) >= areaOf(second.bubbleBounds)) {
-                                    first.bubbleBounds
-                                } else {
-                                    second.bubbleBounds
-                                }
-                            )
-
-                            fun joinFragmentText(firstText: String, secondText: String): String {
-                                if (firstText.length >= 3 && secondText.length >= 3 &&
-                                    (firstText.contains(secondText, ignoreCase = true) ||
-                                        secondText.contains(firstText, ignoreCase = true))
-                                ) {
-                                    return if (firstText.length >= secondText.length) firstText else secondText
-                                }
-                                return translationService.joinTextFragments(firstText, secondText, true)
+                    // join fragments that share the same balloon and prevent any
+                    // remaining lobes from claiming the exact same bubble bounds.
+                    fun mergeSameBubbleFragments(input: List<BubbleCandidate>): List<BubbleCandidate> =
+                        BubbleCandidateMerger.mergeSameBubbleFragments(
+                            input = input,
+                            isJapanese = (ppOriginLang ?: originLang).equals("Japonca", ignoreCase = true),
+                            joinText = { firstText, secondText, firstBeforeSecond ->
+                                translationService.joinTextFragments(firstText, secondText, firstBeforeSecond)
                             }
-
-                            if (verticalCjkMode) {
-                                val minW = minOf(a.textRect.width(), b.textRect.width())
-                                    .coerceAtLeast(1).toFloat()
-                                val sameColumn = kotlin.math.abs(
-                                    a.textRect.exactCenterX() - b.textRect.exactCenterX()
-                                ) < minW * 0.6f
-                                if (sameColumn) {
-                                    val upper = if (a.textRect.top <= b.textRect.top) a else b
-                                    val lower = if (upper === a) b else a
-                                    val gap = (lower.textRect.top - upper.textRect.bottom).toFloat()
-                                    if (gap <= lineHeight * 2.0f) {
-                                        return buildMerged(
-                                            upper,
-                                            lower,
-                                            joinFragmentText(upper.text.trim(), lower.text.trim())
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Aynı satırda sol/sağ bölünmüş parçalar önce denenir;
-                            // kutular yatayda komşu ve dikeyde büyük ölçüde
-                            // örtüşüyorsa tek metin olarak soldan sağa birleştirilir.
-                            val left = if (a.textRect.left <= b.textRect.left) a else b
-                            val right = if (left === a) b else a
-                            val vOverlap = minOf(left.textRect.bottom, right.textRect.bottom) -
-                                maxOf(left.textRect.top, right.textRect.top)
-                            val minH = minOf(left.textRect.height(), right.textRect.height())
-                                .coerceAtLeast(1)
-                            val hGap = (right.textRect.left - left.textRect.right).toFloat()
-                            val vOverlapThreshold = if (verticalCjkMode) 0.35f else 0.5f
-                            val hGapLimit = if (verticalCjkMode) 1.5f else 1.0f
-                            if (vOverlap >= minH * vOverlapThreshold &&
-                                hGap <= lineHeight * hGapLimit &&
-                                hGap > -lineHeight * 0.5f
-                            ) {
-                                val first = if (verticalCjkMode) right else left
-                                val second = if (verticalCjkMode) left else right
-                                return buildMerged(
-                                    first,
-                                    second,
-                                    joinFragmentText(first.text.trim(), second.text.trim())
-                                )
-                            }
-
-                            if (!verticalCjkMode) {
-                                val upper = if (a.textRect.top <= b.textRect.top) a else b
-                                val lower = if (upper === a) b else a
-                                val gap = (lower.textRect.top - upper.textRect.bottom).toFloat()
-                                if (gap > lineHeight * 2.0f) return null
-                                val interW = minOf(upper.textRect.right, lower.textRect.right) -
-                                    maxOf(upper.textRect.left, lower.textRect.left)
-                                if (interW < minOf(upper.textRect.width(), lower.textRect.width()) * 0.30f) return null
-                                return buildMerged(
-                                    upper,
-                                    lower,
-                                    joinFragmentText(upper.text.trim(), lower.text.trim())
-                                )
-                            }
-                            return null
-                        }
-                        val working = if (verticalCjkMode) {
-                            input.sortedWith(
-                                compareByDescending<BubbleCandidate> { it.textRect.right }
-                                    .thenBy { it.textRect.top }
-                            )
-                        } else {
-                            input.sortedWith(
-                                compareBy({ it.textRect.top }, { it.textRect.left })
-                            )
-                        }.toMutableList()
-                        var changed = true
-                        while (changed) {
-                            changed = false
-                            mergeLoop@ for (i in working.indices) {
-                                for (j in i + 1 until working.size) {
-                                    val mergedPair = tryMerge(working[i], working[j]) ?: continue
-                                    working[i] = mergedPair
-                                    working.removeAt(j)
-                                    changed = true
-                                    break@mergeLoop
-                                }
-                            }
-                        }
-
-                        // A balloon can still end up with two OCR candidates when their
-                        // geometry does not look like adjacent fragments, yet both are
-                        // centered on the same safe layout box. Merge those candidates
-                        // before translation; otherwise both translations are drawn in
-                        // the same rectangle and overlap each other.
-                        val consolidated = mutableListOf<BubbleCandidate>()
-                        for (candidate in working) {
-                            val sameTargetIndex = consolidated.indexOfFirst { existing ->
-                                if (!sameBalloon(existing.bubbleBounds, candidate.bubbleBounds)) {
-                                    return@indexOfFirst false
-                                }
-                                val interW = (minOf(existing.targetBox.right, candidate.targetBox.right) -
-                                    maxOf(existing.targetBox.left, candidate.targetBox.left))
-                                    .coerceAtLeast(0)
-                                val interH = (minOf(existing.targetBox.bottom, candidate.targetBox.bottom) -
-                                    maxOf(existing.targetBox.top, candidate.targetBox.top))
-                                    .coerceAtLeast(0)
-                                val intersection = interW.toLong() * interH
-                                val minArea = minOf(
-                                    areaOf(existing.targetBox),
-                                    areaOf(candidate.targetBox)
-                                ).coerceAtLeast(1L)
-                                intersection.toFloat() / minArea >= 0.55f
-                            }
-                            if (sameTargetIndex < 0) {
-                                consolidated.add(candidate)
-                                continue
-                            }
-                            val existing = consolidated[sameTargetIndex]
-                            val joinedText = when {
-                                existing.text.contains(candidate.text, ignoreCase = true) -> existing.text
-                                candidate.text.contains(existing.text, ignoreCase = true) -> candidate.text
-                                else -> translationService.joinTextFragments(
-                                    existing.text,
-                                    candidate.text,
-                                    true
-                                )
-                            }
-                            consolidated[sameTargetIndex] = BubbleCandidate(
-                                targetBox = Rect(existing.targetBox).apply {
-                                    union(candidate.targetBox)
-                                },
-                                text = joinedText,
-                                textRect = Rect(existing.textRect).apply {
-                                    union(candidate.textRect)
-                                },
-                                isBubble = existing.isBubble || candidate.isBubble,
-                                isDark = existing.isDark || candidate.isDark,
-                                bubbleBounds = if (areaOf(existing.bubbleBounds) >= areaOf(candidate.bubbleBounds)) {
-                                    existing.bubbleBounds
-                                } else {
-                                    candidate.bubbleBounds
-                                }
-                            )
-                        }
-                        return consolidated
-                    }
+                        )
 
                     // 3. Eşleştirme ve Çeviri Akışı
                     if (yoloBubbles.isNotEmpty()) {
-                        val sfxBoxes = yoloBubbles.filter {
-                            it.label in setOf("text_free", "onomatopoeia_text")
-                        }
-                            .map { it.toPixelRect(bmpW.toInt(), bmpH.toInt()) }
                         pageAuxBoxes.addAll(sfxBoxes)
+                        val nonPanelBubbles = yoloBubbles.filterNot {
+                            it.label.equals("panel", ignoreCase = true)
+                        }
+                        val balloonLabels = setOf("bubble", "balloon")
+                        val dialogueLabels = setOf("text_bubble", "dialogue_text", "text", "text_free")
+                        val balloonDetections = nonPanelBubbles.filter { it.label in balloonLabels }
+                        val dialogueDetectionEntries = nonPanelBubbles
+                            .filter { it.label in dialogueLabels }
+                            .mapNotNull { det ->
+                                val rect = det.toPixelRect(bmpW.toInt(), bmpH.toInt())
+                                if (rect.isEmpty) null else rect to det.label
+                            }
                         val balloonBoxes = dedupeRegions(
-                            yoloBubbles.filter { it.label in setOf("bubble", "balloon") }
-                                .map { it.toPixelRect(bmpW.toInt(), bmpH.toInt()) }
+                            balloonDetections.map { it.toPixelRect(bmpW.toInt(), bmpH.toInt()) }
                         )
                         val dialogueBoxes = dedupeRegions(
-                            yoloBubbles.filter { it.label in setOf("text_bubble", "dialogue_text", "text") }
-                                .map { it.toPixelRect(bmpW.toInt(), bmpH.toInt()) }
+                            dialogueDetectionEntries.map { it.first }
                         )
 
-                        fun selectContainingBubble(textRect: Rect): Rect? {
-                            if (textRect.isEmpty || balloonBoxes.isEmpty()) return null
-                            val textArea = rectArea(textRect).coerceAtLeast(1L)
-                            val scored = balloonBoxes.filter { !it.isEmpty }.map { bBox ->
-                                val coverage = rectOverlapArea(textRect, bBox).toFloat() / textArea
-                                val containsCenter = bBox.contains(textRect.centerX(), textRect.centerY())
-                                val score = coverage +
-                                    (if (containsCenter) 0.08f else 0f) +
-                                    (if (coverage >= 0.95f) 0.04f else 0f)
-                                Triple(bBox, score, rectArea(bBox))
+                        fun isOversizedArtworkPanelFalseBubble(bubbleRect: Rect, textRect: Rect): Boolean {
+                            val pageArea = (bitmap.width.toLong() * bitmap.height.toLong()).coerceAtLeast(1L)
+                            val bArea = (bubbleRect.width().toLong() * bubbleRect.height().toLong()).coerceAtLeast(1L)
+                            val tArea = (textRect.width().toLong() * textRect.height().toLong()).coerceAtLeast(1L)
+                            val pageFraction = bArea.toFloat() / pageArea.toFloat()
+                            val textFraction = tArea.toFloat() / bArea.toFloat()
+                            if (pageFraction < 0.10f || textFraction >= 0.09f) return false
+                            // Metin dışındaki alanın gerçekten düz balon içi mi yoksa çizimli manga paneli mi olduğunu kontrol et.
+                            val insetX = (bubbleRect.width() * 0.06f).toInt().coerceAtLeast(1)
+                            val insetY = (bubbleRect.height() * 0.06f).toInt().coerceAtLeast(1)
+                            val sL = (bubbleRect.left + insetX).coerceIn(0, bitmap.width - 1)
+                            val sR = (bubbleRect.right - insetX).coerceIn(sL, bitmap.width - 1)
+                            val sT = (bubbleRect.top + insetY).coerceIn(0, bitmap.height - 1)
+                            val sB = (bubbleRect.bottom - insetY).coerceIn(sT, bitmap.height - 1)
+                            val stepX = ((sR - sL) / 18).coerceAtLeast(1)
+                            val stepY = ((sB - sT) / 18).coerceAtLeast(1)
+                            var total = 0
+                            var whiteCount = 0
+                            var darkCount = 0
+                            var darkInkCount = 0
+                            var brightInkCount = 0
+                            val rowW = (sR - sL + 1).coerceAtLeast(1)
+                            val rowBuf = IntArray(rowW)
+                            var y = sT
+                            while (y <= sB) {
+                                bitmap.getPixels(rowBuf, 0, rowW, sL, y, rowW, 1)
+                                var x = sL
+                                while (x <= sR) {
+                                    if (!textRect.contains(x, y)) {
+                                        val px = rowBuf[x - sL]
+                                        val r = (px shr 16) and 0xFF
+                                        val g = (px shr 8) and 0xFF
+                                        val b = px and 0xFF
+                                        val luma = r * 0.299f + g * 0.587f + b * 0.114f
+                                        total++
+                                        if (luma >= 210f) whiteCount++
+                                        if (luma < 80f) darkCount++
+                                        if (luma < 165f) darkInkCount++
+                                        if (luma > 130f) brightInkCount++
+                                    }
+                                    x += stepX
+                                }
+                                y += stepY
                             }
-                            val comparator = compareBy<Triple<Rect, Float, Long>> { it.second }
-                                .thenBy { it.third }
-                            val acceptable = scored.filter { it.second >= 0.35f }
-                            return acceptable.maxWithOrNull(comparator)?.first
+                            if (total < 16) return false
+                            val whiteRatio = whiteCount.toFloat() / total
+                            val darkRatio = darkCount.toFloat() / total
+                            val darkInkRatio = darkInkCount.toFloat() / total
+                            val brightInkRatio = brightInkCount.toFloat() / total
+                            val isCleanUniformBubble =
+                                (whiteRatio >= 0.85f && darkInkRatio <= 0.10f) ||
+                                (darkRatio >= 0.85f && brightInkRatio <= 0.10f)
+                            return !isCleanUniformBubble
                         }
 
-                        fun matchingTextDetection(textRect: Rect): Rect? {
-                            if (dialogueBoxes.isEmpty() || textRect.isEmpty) return null
+                        fun selectContainingBubble(textRect: Rect): Rect? {
+                            val candidate = FallbackBubbleSupport.selectContainingBalloon(textRect, balloonBoxes)
+                                ?: return null
+                            if (isOversizedArtworkPanelFalseBubble(candidate, textRect)) {
+                                val smallerValid = balloonBoxes.filter { it != candidate && !isOversizedArtworkPanelFalseBubble(it, textRect) }
+                                return FallbackBubbleSupport.selectContainingBalloon(textRect, smallerValid)
+                            }
+                            return candidate
+                        }
+
+                        fun matchingTextDetectionEntry(textRect: Rect): Pair<Rect, String>? {
+                            if (dialogueDetectionEntries.isEmpty() || textRect.isEmpty) return null
                             val textArea = (textRect.width().toLong() * textRect.height()).coerceAtLeast(1L)
-                            return dialogueBoxes.mapNotNull { detection ->
+                            return dialogueDetectionEntries.mapNotNull { (detection, label) ->
                                 val intersectionWidth = (minOf(textRect.right, detection.right) - maxOf(textRect.left, detection.left))
                                     .coerceAtLeast(0)
                                 val intersectionHeight = (minOf(textRect.bottom, detection.bottom) - maxOf(textRect.top, detection.top))
@@ -2901,16 +3222,18 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                 val overlap = (intersectionWidth.toLong() * intersectionHeight).toFloat() / textArea.toFloat()
                                 val containsCenter = detection.contains(textRect.centerX(), textRect.centerY())
                                 val score = overlap + if (containsCenter) 0.05f else 0f
-                                if (score < 0.20f) null else detection to score
+                                if (score < 0.20f) null else Triple(detection, label, score)
                             }
                                 .sortedWith(
-                                    compareByDescending<Pair<Rect, Float>> { it.second }
+                                    compareByDescending<Triple<Rect, String, Float>> { it.third }
                                         .thenByDescending { it.first.width().toLong() * it.first.height() }
                                 )
                                 .firstOrNull()
-                                ?.first
-                                ?.let(::Rect)
+                                ?.let { Rect(it.first) to it.second }
                         }
+
+                        fun matchingTextDetection(textRect: Rect): Rect? =
+                            matchingTextDetectionEntry(textRect)?.first
 
                         // Keep tight text detections even when they lie inside a
                         // balloon; they are useful anchors for OCR assignment.
@@ -2918,7 +3241,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                         // grouping. text_bubble detections describe text regions and may
                         // split one sentence into several boxes inside the same balloon.
                         // Use them only when the model found no balloon at all.
-                        val yoloBoxes = (if (balloonBoxes.isNotEmpty()) balloonBoxes else dialogueBoxes).distinct()
+                        val yoloBoxes = dedupeRegions(balloonBoxes + dialogueBoxes)
 
                         val pureSfxBoxes = sfxBoxes.filter { sfx ->
                             yoloBoxes.none { yBox ->
@@ -2946,6 +3269,9 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                             (interArea.toFloat() / textArea.toFloat()) > 0.40f ||
                                 sfx.contains(textRect.centerX(), textRect.centerY())
                         }
+
+                        fun isBubbleInteriorDark(bubbleRect: Rect?): Boolean =
+                            FallbackBubbleSupport.isBubbleInteriorDark(bitmap, bubbleRect)
 
                         val ocrAssignments = mutableMapOf<Int, Int>()
                         for ((ocrIdx, ocr) in ocrBlocks.withIndex()) {
@@ -2978,8 +3304,15 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                 val isCenterIn = yoloBox.contains(ocr.rect.centerX(), ocr.rect.centerY())
                                 val vDistToTop = kotlin.math.abs(ocr.rect.bottom - yoloBox.top)
                                 val vDistToBottom = kotlin.math.abs(ocr.rect.top - yoloBox.bottom)
-                                val isNearVerticalEdge = (vDistToTop <= yoloBox.height() * 0.28f || vDistToBottom <= yoloBox.height() * 0.28f) &&
-                                    ocr.rect.centerX() in (yoloBox.left - 20)..(yoloBox.right + 20)
+                                val maxEdgeGap = minOf(yoloBox.height() * 0.14f, ocr.rect.height() * 0.75f, 28f)
+                                val belongsToOtherBox = yoloBoxes.any { other ->
+                                    other !== yoloBox && other.contains(ocr.rect.centerX(), ocr.rect.centerY())
+                                }
+                                val isNearVerticalEdge = !belongsToOtherBox &&
+                                    overlap >= 0.05f &&
+                                    interW >= ocr.rect.width() * 0.45f &&
+                                    (vDistToTop <= maxEdgeGap || vDistToBottom <= maxEdgeGap) &&
+                                    ocr.rect.centerX() in yoloBox.left..yoloBox.right
                                 val score = when {
                                     isCenterIn -> overlap + 0.05f
                                     overlap >= 0.25f -> overlap
@@ -2988,10 +3321,11 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 val currentBestArea = yoloBoxes.getOrNull(bestYoloIdx)?.let {
                                     it.width().toLong() * it.height()
-                                } ?: -1L
+                                } ?: Long.MAX_VALUE
                                 val candidateArea = yoloBox.width().toLong() * yoloBox.height()
+                                // Eşit skorda en içteki (en küçük) balonu tercih et ki bileşik dış kutu komşu balonları yutmasın.
                                 if (score >= 0.20f &&
-                                    (score > bestOverlap || (score == bestOverlap && candidateArea > currentBestArea))
+                                    (score > bestOverlap || (score == bestOverlap && candidateArea < currentBestArea))
                                 ) {
                                     bestOverlap = score
                                     bestYoloIdx = yoloIdx
@@ -3030,6 +3364,114 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                 }
                             }
+                        }
+
+                        fun buildYoloBubbleCandidate(
+                            textBounds: Rect,
+                            rawText: String
+                        ): BubbleCandidate? {
+                            val cleanedText = translationService.cleanOcrArtifacts(rawText, ppOriginLang ?: originLang)
+                            val analysis = translationService.analyzeBubble(bitmap, textBounds)
+                            val containingBubble = selectContainingBubble(textBounds)
+                            val matchedDialogue = if (containingBubble == null) matchingTextDetectionEntry(textBounds) else null
+                            val dialogueBounds = matchedDialogue?.first
+                            val isDarkBubble = analysis.isDarkBubble ||
+                                isBubbleInteriorDark(containingBubble ?: dialogueBounds) ||
+                                (containingBubble == null && FallbackBubbleSupport.isColoredOrDarkWithLightText(bitmap, textBounds))
+                            val hasDetectedRectFrame = containingBubble == null &&
+                                BubbleContourExtractor.detectRectangularFrameFromBitmap(
+                                    bitmap = bitmap,
+                                    bubbleBox = dialogueBounds ?: textBounds,
+                                    pageOriginalWidth = bitmap.width.toFloat(),
+                                    pageOriginalHeight = bitmap.height.toFloat()
+                                )?.isUsable == true
+                            val finalIsBubble = containingBubble != null || hasDetectedRectFrame
+                            val dialogueValidationIsBubble = containingBubble != null ||
+                                (matchedDialogue?.second != "text" && finalIsBubble)
+                            if (cleanedText.isBlank() || !translationService.isValidDialogueText(cleanedText, isBubble = dialogueValidationIsBubble)) {
+                                return null
+                            }
+                            val bubbleBounds = when {
+                                containingBubble != null -> containingBubble
+                                finalIsBubble && dialogueBounds != null -> {
+                                    if (dialogueBounds.contains(textBounds)) Rect(dialogueBounds)
+                                    else Rect(dialogueBounds).apply { union(textBounds) }
+                                }
+                                finalIsBubble -> FallbackBubbleSupport.boundFallbackRefinedBox(
+                                    bitmap = bitmap,
+                                    textRect = textBounds,
+                                    rawRefined = translationService.refineBubbleBounds(bitmap, textBounds, isDarkBubble),
+                                    isDarkBubble = isDarkBubble
+                                )
+                                else -> dialogueBounds ?: textBounds
+                            }
+                            val candidateContour = when {
+                                containingBubble != null -> {
+                                    val rectFrame = BubbleContourExtractor.detectRectangularFrameFromBitmap(
+                                        bitmap = bitmap,
+                                        bubbleBox = bubbleBounds,
+                                        pageOriginalWidth = bitmap.width.toFloat(),
+                                        pageOriginalHeight = bitmap.height.toFloat()
+                                    )?.takeIf { it.isUsable }
+                                    if (rectFrame != null) {
+                                        rectFrame
+                                    } else {
+                                        val yoloContour = (balloonDetections.firstOrNull { yb ->
+                                            yb.toPixelRect(bitmap.width, bitmap.height) == bubbleBounds
+                                        }?.contourProfile ?: balloonDetections.firstOrNull { yb ->
+                                            yb.toPixelRect(bitmap.width, bitmap.height).contains(textBounds.centerX(), textBounds.centerY())
+                                        }?.contourProfile)?.takeIf { it.isUsable }
+                                        val bfsContour = BubbleContourExtractor.extractFromBitmap(
+                                            bitmap = bitmap,
+                                            bubbleBox = bubbleBounds,
+                                            anchorBox = textBounds,
+                                            pageOriginalWidth = bitmap.width.toFloat(),
+                                            pageOriginalHeight = bitmap.height.toFloat(),
+                                            isDarkBubble = isDarkBubble,
+                                            marginScale = 0.55f
+                                        )?.takeIf { it.isUsable }
+                                        val bfsPinched = bfsContour != null && yoloContour != null &&
+                                            (bfsContour.lastValidRow - bfsContour.firstValidRow + 1).toFloat() / bfsContour.rowCount.coerceAtLeast(1) < ((yoloContour.lastValidRow - yoloContour.firstValidRow + 1).toFloat() / yoloContour.rowCount.coerceAtLeast(1)) * 0.72f
+                                        when {
+                                            bfsContour != null && !bfsPinched -> bfsContour
+                                            yoloContour != null -> yoloContour
+                                            else -> bfsContour
+                                        }
+                                    }
+                                }
+                                finalIsBubble -> {
+                                    FallbackBubbleSupport.resolveNonBalloonContour(
+                                        bitmap = bitmap,
+                                        textBounds = textBounds,
+                                        bubbleBounds = bubbleBounds,
+                                        isDarkBubble = isDarkBubble,
+                                        dialogueLabel = matchedDialogue?.second
+                                    )
+                                }
+                                else -> null
+                            }
+                            // Size bubble text from the balloon interior. The tight
+                            // text_bubble detection remains a fallback anchor, but
+                            // fitting to it left longer translations needlessly tiny.
+                            val isRectangularBox = !finalIsBubble ||
+                                (candidateContour?.isRectangularLike == true) ||
+                                (containingBubble == null && matchedDialogue?.second.equals("text", ignoreCase = true))
+                            val targetBox = (if (finalIsBubble) {
+                                BubbleLayoutGeometry.centeredLayoutBox(textBounds, bubbleBounds, isRectangular = isRectangularBox)
+                            } else {
+                                null
+                            })
+                                ?: dialogueBounds
+                                ?: Rect(textBounds)
+                            return BubbleCandidate(
+                                targetBox = targetBox,
+                                text = cleanedText,
+                                textRect = textBounds,
+                                isBubble = finalIsBubble,
+                                isDark = isDarkBubble,
+                                bubbleBounds = bubbleBounds,
+                                contourProfile = candidateContour
+                            )
                         }
 
                         val matchedOcrIndices = mutableSetOf<Int>()
@@ -3078,39 +3520,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                     detectedBubbles = balloonBoxes
                                 )
                                 for (textGroup in textGroups) {
-                                    val cleanedText = translationService.cleanOcrArtifacts(textGroup.text, ppOriginLang ?: originLang)
-                                    val textBounds = Rect(textGroup.rect)
-                                    val analysis = translationService.analyzeBubble(bitmap, textBounds)
-                                    val containingBubble = selectContainingBubble(textBounds)
-                                    val finalIsBubble = containingBubble != null || analysis.isBubble
-
-                                    if (cleanedText.isNotBlank() && translationService.isValidDialogueText(cleanedText, isBubble = finalIsBubble)) {
-                                        val bubbleBounds = when {
-                                            containingBubble != null -> containingBubble
-                                            analysis.isBubble -> translationService.refineBubbleBounds(bitmap, textBounds, analysis.isDarkBubble)
-                                            else -> textBounds
-                                        }
-                                        // Size bubble text from the balloon interior. The tight
-                                        // text_bubble detection remains a fallback anchor, but
-                                        // fitting to it left longer translations needlessly tiny.
-                                        val targetBox = (if (finalIsBubble) {
-                                            BubbleLayoutGeometry.centeredLayoutBox(textBounds, bubbleBounds)
-                                        } else {
-                                            null
-                                        })
-                                            ?: matchingTextDetection(textBounds)
-                                            ?: Rect(textBounds)
-                                        candidates.add(
-                                            BubbleCandidate(
-                                                targetBox = targetBox,
-                                                text = cleanedText,
-                                                textRect = textBounds,
-                                                isBubble = finalIsBubble,
-                                                isDark = analysis.isDarkBubble,
-                                                bubbleBounds = bubbleBounds
-                                            )
-                                        )
-                                    }
+                                    buildYoloBubbleCandidate(Rect(textGroup.rect), textGroup.text)?.let(candidates::add)
                                 }
                             }
                         }
@@ -3128,34 +3538,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                             detectedBubbles = balloonBoxes
                         )
                         clusteredUnmatched.forEach { cluster ->
-                            val cleanedText = translationService.cleanOcrArtifacts(cluster.text, ppOriginLang ?: originLang)
-                            val analysis = translationService.analyzeBubble(bitmap, cluster.rect)
-                            val containingBubble = selectContainingBubble(cluster.rect)
-                            val finalIsBubble = containingBubble != null || analysis.isBubble
-                            if (translationService.isValidDialogueText(cleanedText, isBubble = finalIsBubble)) {
-                                val refinedBox = when {
-                                    containingBubble != null -> containingBubble
-                                    analysis.isBubble -> translationService.refineBubbleBounds(bitmap, cluster.rect, analysis.isDarkBubble)
-                                    else -> cluster.rect
-                                }
-                                val targetBox = (if (finalIsBubble) {
-                                    BubbleLayoutGeometry.centeredLayoutBox(cluster.rect, refinedBox)
-                                } else {
-                                    null
-                                })
-                                    ?: matchingTextDetection(cluster.rect)
-                                    ?: Rect(cluster.rect)
-                                candidates.add(
-                                    BubbleCandidate(
-                                        targetBox = targetBox,
-                                        text = cleanedText,
-                                        textRect = cluster.rect,
-                                        isBubble = finalIsBubble,
-                                        isDark = analysis.isDarkBubble,
-                                        bubbleBounds = refinedBox
-                                    )
-                                )
-                            }
+                            buildYoloBubbleCandidate(Rect(cluster.rect), cluster.text)?.let(candidates::add)
                         }
 
                         _detectedBubblesMap.update { current ->
@@ -3167,10 +3550,23 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                         clusteredBlocks.forEach { raw ->
                             val cleanedText = translationService.cleanOcrArtifacts(raw.text, ppOriginLang ?: originLang)
                             val analysis = translationService.analyzeBubble(bitmap, raw.rect)
-                            if (translationService.isValidDialogueText(cleanedText, isBubble = analysis.isBubble)) {
-                                val refinedBox = if (analysis.isBubble) translationService.refineBubbleBounds(bitmap, raw.rect, analysis.isDarkBubble) else raw.rect
-                                val targetBox = (if (analysis.isBubble) {
-                                    BubbleLayoutGeometry.centeredLayoutBox(raw.rect, refinedBox)
+                            val isDarkBubble = analysis.isDarkBubble ||
+                                FallbackBubbleSupport.isColoredOrDarkWithLightText(bitmap, raw.rect)
+                            val finalIsBubble = analysis.isBubble || isDarkBubble
+                            if (cleanedText.isNotBlank() && translationService.isValidDialogueText(cleanedText, isBubble = finalIsBubble)) {
+                                val refinedBox = if (finalIsBubble) {
+                                    FallbackBubbleSupport.boundFallbackRefinedBox(
+                                        bitmap = bitmap,
+                                        textRect = raw.rect,
+                                        rawRefined = translationService.refineBubbleBounds(bitmap, raw.rect, isDarkBubble),
+                                        isDarkBubble = isDarkBubble
+                                    )
+                                } else {
+                                    raw.rect
+                                }
+                                val isRectangularBox = !finalIsBubble || (regionMode && isPpOcrAny) || isDarkBubble
+                                val targetBox = (if (finalIsBubble) {
+                                    BubbleLayoutGeometry.centeredLayoutBox(raw.rect, refinedBox, isRectangular = isRectangularBox)
                                 } else {
                                     null
                                 }) ?: raw.rect
@@ -3179,8 +3575,8 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                         targetBox = targetBox,
                                         text = cleanedText,
                                         textRect = raw.rect,
-                                        isBubble = analysis.isBubble,
-                                        isDark = analysis.isDarkBubble,
+                                        isBubble = finalIsBubble,
+                                        isDark = isDarkBubble,
                                         bubbleBounds = refinedBox
                                     )
                                 )
@@ -3194,20 +3590,45 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
 
                     // Metinleri çevir
                     if (mergedCandidates.isNotEmpty()) {
-                        val candidateRequests = mergedCandidates.map { cand ->
-                            val r = cand.textRect
-                            val id = "$pageIdx:${r.left},${r.top},${r.right},${r.bottom}:${cand.text.hashCode()}"
-                            TranslationRequest(id, cand.text)
-                        }
                         val detectedLang = if (forcedSourceCode != null) {
                             originLang
                         } else {
-                            val ocrDefaultLang = if (ocrEngine.equals("PP-OCRv5", ignoreCase = true)) {
+                            val ocrDefaultLang = if (isPpOcrAny) {
                                 ppOriginLang ?: originLang
                             } else {
                                 originLang
                             }
                             translationService.detectRealLanguage(ocrBlocks, ocrDefaultLang)
+                        }
+                        val orderedCandidates = FallbackBubbleSupport.sortCandidatesByPanelReadingOrder(
+                            candidates = mergedCandidates,
+                            pagePanels = pagePanels,
+                            originLang = detectedLang
+                        )
+                        val pageWidthPx = bitmap.width.coerceAtLeast(1)
+                        val dpPerPx = 380f / pageWidthPx.toFloat()
+                        val candidateRequests = orderedCandidates.map { cand ->
+                            val r = cand.textRect
+                            val id = "$pageIdx:${r.left},${r.top},${r.right},${r.bottom}:${cand.text.hashCode()}"
+                            if (cand.isBubble) {
+                                val box = cand.bubbleBounds.takeUnless { it.isEmpty } ?: cand.targetBox
+                                if (box.width() >= 24 && box.height() >= 24) {
+                                    val wDp = box.width() * dpPerPx
+                                    val hDp = box.height() * dpPerPx
+                                    val maxChars = ((0.62f * wDp * hDp) / 71f).toInt().coerceIn(18, 180)
+                                    val aspect = box.width().toFloat() / box.height().toFloat()
+                                    val shape = when {
+                                        aspect < 0.72f -> "narrow"
+                                        aspect > 1.45f -> "wide"
+                                        else -> "balanced"
+                                    }
+                                    TranslationRequest(id, cand.text, maxCharsHint = maxChars, shapeHint = shape)
+                                } else {
+                                    TranslationRequest(id, cand.text)
+                                }
+                            } else {
+                                TranslationRequest(id, cand.text)
+                            }
                         }
                         val gemModel = preferences.geminiModel.first()
                         val engineIsMlKit = prefEngine.trim().let {
@@ -3237,7 +3658,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                             emitTranslationNotice("Çeviri başarısız (motor: $prefEngine). İnternet bağlantısını ve API anahtarını kontrol edin.")
                         }
 
-                        mergedCandidates.forEachIndexed { idx, cand ->
+                        orderedCandidates.forEachIndexed { idx, cand ->
                             val request = candidateRequests[idx]
                             val result = resultsById[request.id]
                             if (result == null) {
@@ -3254,6 +3675,12 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                 bitmap,
                                 cand.textRect,
                                 cand.isDark
+                            )
+                            val sampledStyle = OriginalTextStyleSampler.sample(
+                                bitmap = bitmap,
+                                textRect = cand.textRect,
+                                isBubble = cand.isBubble,
+                                originalText = cand.text
                             )
                             finalBlocks.add(
                                 TextBlockObj(
@@ -3273,11 +3700,15 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                     layoutBox = cand.targetBox,
                                     translationSucceeded = result?.succeeded == true,
                                     coordinateImageWidth = bitmap.width,
-                                    coordinateImageHeight = bitmap.height
+                                    coordinateImageHeight = bitmap.height,
+                                    contourProfile = cand.contourProfile,
+                                    sampledTextColor = sampledStyle.textColor,
+                                    sampledOutlineColor = sampledStyle.outlineColor,
+                                    isLeftAligned = sampledStyle.isLeftAligned
                                 )
                             )
                         }
-                        translationCanBeCached = finalBlocks.size == mergedCandidates.size &&
+                        translationCanBeCached = finalBlocks.size == orderedCandidates.size &&
                             finalBlocks.all { it.translationSucceeded }
                     } else {
                         Log.d("TR", "Çevrilecek aday bulunamadı (candidates=0).")
@@ -3310,10 +3741,26 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                                 current + (pageIdx to finalBlocks)
                         }
                     }
-                    if (translationCanBeCached) {
+                    val canPersistDurable = translationCanBeCached &&
+                        !snapshotChapterId.isNullOrBlank() &&
+                        !snapshotSourceName.isNullOrBlank() &&
+                        !snapshotPageUrl.isNullOrBlank() &&
+                        isCacheableSource(snapshotChapterId, snapshotSourceName)
+                    if (canPersistDurable) {
                         // Kalıcı önbellek: uygulama yeniden açıldığında beklemeden gösterilir.
                         // Kısmi sonuçlar kalıcı cache'e yazılmaz; sonraki açılışta sayfa yeniden denenir.
-                        persistTranslatedPage(pageIdx, finalBlocks, maskedBitmap)
+                        persistTranslatedPage(
+                            pageIdx = pageIdx,
+                            blocks = finalBlocks,
+                            masked = maskedBitmap,
+                            chapterId = snapshotChapterId,
+                            sourceName = snapshotSourceName,
+                            pageUrl = snapshotPageUrl
+                        )
+                    } else if (finalBlocks.isNotEmpty()) {
+                        // Kalıcı cache'e yazılmayan (kısmi/lokal) sayfalar da kaydırma sonrası
+                        // RAM'den düşerse diskten anında geri yüklenebilsin.
+                        saveSessionMaskedPage(generation, pageIdx, maskedBitmap)
                     }
                     if (translationCanBeCached) {
                         Log.d("TR", "Sayfa $pageIdx çeviri akışıyla tamamlandı.")
@@ -3366,10 +3813,20 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                 targetLang = targetLangCode
             )
             correctionDao.insertCorrection(entity)
-            val currentIdx = _currentPageIndex.value
-            _translatedPagesMap.update { it - currentIdx }
-            _maskedPagesMap.update { it - currentIdx }
-            translatePageIfNeeded(currentIdx)
+            val normalizedTarget = entity.originalText
+            _translatedPagesMap.update { current ->
+                current.mapValues { (_, blocks) ->
+                    blocks.map { block ->
+                        if (block.originalText.isNotBlank() &&
+                            translationService.normalizeForCache(block.originalText) == normalizedTarget
+                        ) {
+                            block.copy(translatedText = turkishText)
+                        } else {
+                            block
+                        }
+                    }
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -4111,6 +4568,36 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun repairMissingLinkedCovers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val linkedMangas = mangaDao.getAllMangas().filter { it.linkedFolderId != null }
+                for (manga in linkedMangas) {
+                    if (linkedPageResolver.isCoverFileUsable(manga.coverUrl)) continue
+                    val repairedUrl = when {
+                        linkedPageResolver.hasCachedCover(manga.id) ->
+                            linkedPageResolver.cachedCoverUrl(manga.id)
+                        else -> linkedPageResolver.migrateLegacyCoverIfPresent(manga.id) ?: run {
+                            val firstChapter = chapterDao.getChaptersByMangaIdSync(manga.id)
+                                .minByOrNull { it.chapterNumber }
+                            val firstLocator = firstChapter?.linkedPageLocator
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { PagePathCodec.decode(it).firstOrNull() }
+                            if (firstLocator != null) {
+                                linkedPageResolver.cacheCoverThumbnail(manga.id, firstLocator)
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                    if (!repairedUrl.isNullOrBlank() && repairedUrl != manga.coverUrl) {
+                        mangaDao.updateManga(manga.copy(coverUrl = repairedUrl))
+                    }
+                }
+            }
+        }
+    }
+
     fun deleteMangaCompletely(manga: MangaEntity, onFinished: (Boolean, String) -> Unit = { _, _ -> }) {
         viewModelScope.launch(Dispatchers.IO) {
             data class StagedFile(val original: File, val staged: File)
@@ -4191,6 +4678,7 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
                 synchronized(downloadStateLock) {
                     chapterIdsToCancel.forEach(cancelledDownloadIds::remove)
                 }
+                clearTranslationCacheForChapters(chapterIdsToCancel)
                 if (isLinked) linkedPageResolver.deleteCachedCover(manga.id)
 
                 val undeletedPaths = stagedFiles.filterNot { entry ->
@@ -4276,17 +4764,26 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setDetectorModelType(type: DetectorModel) {
+        viewModelScope.launch {
+            preferences.setDetectorModelType(type.id)
+            bubbleDetector.yoloDetector.switchModel(type)
+        }
+    }
+
     fun isYoloModelLoaded(): Boolean = bubbleDetector.yoloDetector.isModelLoaded()
 
     fun getYoloModelInfo(): Map<String, String> = bubbleDetector.yoloDetector.getModelInfo()
 
+    private val webSourceResolverInstance: (String) -> MangaSource? = { sourceName ->
+        webSiteStore.siteBySourceName(sourceName)?.let { site ->
+            WebSiteSource(site, context)
+        }
+    }
+
     init {
         context.registerComponentCallbacks(pageMemoryCallbacks)
-        MangaSourceRegistry.webSourceResolver = { sourceName ->
-            webSiteStore.siteBySourceName(sourceName)?.let { site ->
-                WebSiteSource(site, context)
-            }
-        }
+        MangaSourceRegistry.webSourceResolver = webSourceResolverInstance
 
         viewModelScope.launch {
             preferences.pageQuality.distinctUntilChanged().collect { quality ->
@@ -4307,6 +4804,14 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         refreshLinkedSources()
+        repairMissingLinkedCovers()
+
+        viewModelScope.launch {
+            preferences.detectorModelType.distinctUntilChanged().collect { typeId ->
+                val modelType = DetectorModel.fromId(typeId)
+                bubbleDetector.yoloDetector.switchModel(modelType)
+            }
+        }
 
         viewModelScope.launch {
             preferences.pinnedSources.collect { pinned ->
@@ -4393,6 +4898,11 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        if (MangaSourceRegistry.webSourceResolver === webSourceResolverInstance) {
+            MangaSourceRegistry.webSourceResolver = null
+        }
+        activeDownloadCalls.keys.toList().forEach(::cancelDownloadCalls)
+        activeDownloadCalls.clear()
         viewModelScope.coroutineContext.cancelChildren()
         context.unregisterComponentCallbacks(pageMemoryCallbacks)
         prefetchJobMap.values.forEach { it.cancel() }
@@ -4403,6 +4913,8 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         activePageJobs.clear()
         inProgressPages.clear()
         _isTranslationLoading.value = false
+        _maskedPagesMap.value = emptyMap()
+        clearSessionMaskedFiles()
         evictReaderBitmapCaches()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { bubbleDetector.yoloDetector.closeSession() }
@@ -4410,4 +4922,987 @@ class MangaViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { translationService.closeAllTranslators() }
         super.onCleared()
     }
+}
+
+internal data class BubbleCandidate(
+    val targetBox: Rect,
+    val text: String,
+    val textRect: Rect,
+    val isBubble: Boolean,
+    val isDark: Boolean,
+    val bubbleBounds: Rect = targetBox,
+    val contourProfile: ContourScanlineProfile? = null
+)
+
+internal object BubbleCandidateMerger {
+
+    private data class WorkingCandidate(
+        val candidate: BubbleCandidate,
+        val lineHeightPx: Float
+    )
+
+    fun areaOf(r: Rect): Long = if (r.isEmpty) 0L else r.width().toLong() * r.height().toLong()
+
+    fun overlapArea(a: Rect, b: Rect): Long {
+        val interW = (minOf(a.right, b.right) - maxOf(a.left, b.left)).coerceAtLeast(0)
+        val interH = (minOf(a.bottom, b.bottom) - maxOf(a.top, b.top)).coerceAtLeast(0)
+        return interW.toLong() * interH
+    }
+
+    fun sameBalloon(a: Rect, b: Rect): Boolean {
+        if (a.isEmpty || b.isEmpty) return false
+        if (a == b) return true
+        val inter = overlapArea(a, b)
+        val areaA = areaOf(a)
+        val areaB = areaOf(b)
+        val maxArea = maxOf(areaA, areaB).coerceAtLeast(1L)
+        val unionArea = (areaA + areaB - inter).coerceAtLeast(1L)
+        val iou = inter.toFloat() / unionArea
+        return iou >= 0.55f || inter.toFloat() / maxArea >= 0.85f
+    }
+
+    fun defaultJoinTextFragments(t1: String, t2: String, isFirstBeforeSecond: Boolean): String {
+        val first = if (isFirstBeforeSecond) t1.trim() else t2.trim()
+        val second = if (isFirstBeforeSecond) t2.trim() else t1.trim()
+        if (first.isEmpty()) return second
+        if (second.isEmpty()) return first
+        if (first.equals(second, ignoreCase = true)) return first
+        return if (first.endsWith("-") && first.length > 1 && first[first.length - 2].isLetter()) {
+            first.dropLast(1) + second
+        } else {
+            "$first $second"
+        }.replace("\\s+".toRegex(), " ")
+    }
+
+    /**
+     * Drops stray 1-character ASCII artifacts (such as an isolated "O" from sweatdrops
+     * or bubble borders) when the same balloon already contains a substantially longer
+     * valid dialogue block. Preserves legitimate inline "I" / "A" words on the same row.
+     */
+    fun filterGhostSingleCharFragments(input: List<BubbleCandidate>): List<BubbleCandidate> {
+        if (input.size <= 1) return input
+        return input.filterIndexed { idx, cand ->
+            val cleaned = cand.text.trim()
+            val alnumCount = cleaned.count { it.isLetterOrDigit() }
+            val isAsciiOnly = cleaned.all { it.code < 128 }
+            if (!isAsciiOnly || alnumCount > 1) return@filterIndexed true
+
+            val candArea = areaOf(cand.textRect)
+            val bubbleArea = areaOf(cand.bubbleBounds).coerceAtLeast(1L)
+            val isGhost = input.indices.any { otherIdx ->
+                if (otherIdx == idx) return@any false
+                val other = input[otherIdx]
+                if (!sameBalloon(cand.bubbleBounds, other.bubbleBounds)) return@any false
+                val otherAlnum = other.text.trim().count { it.isLetterOrDigit() }
+                if (otherAlnum < 3) return@any false
+
+                val inter = overlapArea(cand.textRect, other.textRect)
+                if (inter > 0L) return@any true
+
+                // Preserve legitimate inline "I" / "A" words that sit horizontally next to a word on the same line.
+                val isInlineEnglishToken = cleaned == "I" || cleaned.equals("A", ignoreCase = true)
+                if (isInlineEnglishToken) {
+                    val vOverlap = minOf(cand.textRect.bottom, other.textRect.bottom) -
+                        maxOf(cand.textRect.top, other.textRect.top)
+                    val minH = minOf(cand.textRect.height(), other.textRect.height()).coerceAtLeast(1)
+                    val maxH = maxOf(cand.textRect.height(), other.textRect.height()).coerceAtLeast(1)
+                    val hGap = maxOf(
+                        cand.textRect.left - other.textRect.right,
+                        other.textRect.left - cand.textRect.right
+                    ).toFloat()
+                    if (vOverlap >= minH * 0.50f &&
+                        minH >= maxH * 0.55f &&
+                        hGap in (-minH * 0.5f)..(minH * 1.2f)
+                    ) {
+                        return@any false
+                    }
+                }
+
+                val otherArea = areaOf(other.textRect).coerceAtLeast(1L)
+                candArea <= otherArea * 0.65f || candArea <= bubbleArea * 0.30f
+            }
+            !isGhost
+        }
+    }
+
+    fun mergeSameBubbleFragments(
+        input: List<BubbleCandidate>,
+        isJapanese: Boolean = false,
+        joinText: (String, String, Boolean) -> String = ::defaultJoinTextFragments
+    ): List<BubbleCandidate> {
+        val filtered = filterGhostSingleCharFragments(input)
+        if (filtered.size <= 1) return filtered
+
+        val verticalCjkMode = isJapanese &&
+            filtered.count { it.textRect.height() > it.textRect.width() * 1.3f } * 2 >= filtered.size
+
+        fun joinFragmentText(firstText: String, secondText: String): String {
+            if (firstText.length >= 3 && secondText.length >= 3 &&
+                (firstText.contains(secondText, ignoreCase = true) ||
+                    secondText.contains(firstText, ignoreCase = true))
+            ) {
+                return if (firstText.length >= secondText.length) firstText else secondText
+            }
+            return joinText(firstText, secondText, true)
+        }
+
+        fun buildMerged(
+            first: WorkingCandidate,
+            second: WorkingCandidate,
+            joinedText: String
+        ): WorkingCandidate {
+            val a = first.candidate
+            val b = second.candidate
+            return WorkingCandidate(
+                candidate = BubbleCandidate(
+                    targetBox = Rect(
+                        minOf(a.targetBox.left, b.targetBox.left),
+                        minOf(a.targetBox.top, b.targetBox.top),
+                        maxOf(a.targetBox.right, b.targetBox.right),
+                        maxOf(a.targetBox.bottom, b.targetBox.bottom)
+                    ),
+                    text = joinedText,
+                    textRect = Rect(
+                        minOf(a.textRect.left, b.textRect.left),
+                        minOf(a.textRect.top, b.textRect.top),
+                        maxOf(a.textRect.right, b.textRect.right),
+                        maxOf(a.textRect.bottom, b.textRect.bottom)
+                    ),
+                    isBubble = a.isBubble || b.isBubble,
+                    isDark = a.isDark || b.isDark,
+                    bubbleBounds = if (areaOf(a.bubbleBounds) >= areaOf(b.bubbleBounds)) {
+                        a.bubbleBounds
+                    } else {
+                        b.bubbleBounds
+                    },
+                    contourProfile = if (areaOf(a.bubbleBounds) >= areaOf(b.bubbleBounds)) {
+                        a.contourProfile
+                    } else {
+                        b.contourProfile
+                    }
+                ),
+                lineHeightPx = minOf(first.lineHeightPx, second.lineHeightPx).coerceAtLeast(1f)
+            )
+        }
+
+        fun fragmentContainedInBubble(inner: Rect, outerBubble: Rect): Boolean {
+            if (inner.isEmpty || outerBubble.isEmpty) return false
+            val interW = (minOf(inner.right, outerBubble.right) - maxOf(inner.left, outerBubble.left)).coerceAtLeast(0)
+            val interH = (minOf(inner.bottom, outerBubble.bottom) - maxOf(inner.top, outerBubble.top)).coerceAtLeast(0)
+            val interArea = interW.toLong() * interH.toLong()
+            val innerArea = areaOf(inner).coerceAtLeast(1L)
+            return interArea >= innerArea * 70L / 100L
+        }
+
+        fun tryMerge(firstW: WorkingCandidate, secondW: WorkingCandidate): WorkingCandidate? {
+            val a = firstW.candidate
+            val b = secondW.candidate
+            val bHasOwnDistinctBubble = b.isBubble && b.bubbleBounds != b.textRect && !sameBalloon(a.bubbleBounds, b.bubbleBounds)
+            val aHasOwnDistinctBubble = a.isBubble && a.bubbleBounds != a.textRect && !sameBalloon(a.bubbleBounds, b.bubbleBounds)
+            val sharesBalloon = sameBalloon(a.bubbleBounds, b.bubbleBounds) ||
+                (a.isBubble && !bHasOwnDistinctBubble && fragmentContainedInBubble(b.textRect, a.bubbleBounds)) ||
+                (b.isBubble && !aHasOwnDistinctBubble && fragmentContainedInBubble(a.textRect, b.bubbleBounds))
+            if (!sharesBalloon) return null
+            val lineHeight = minOf(firstW.lineHeightPx, secondW.lineHeightPx).coerceAtLeast(1f)
+
+            if (verticalCjkMode) {
+                val minW = minOf(a.textRect.width(), b.textRect.width()).coerceAtLeast(1).toFloat()
+                val sameColumn = kotlin.math.abs(a.textRect.exactCenterX() - b.textRect.exactCenterX()) < minW * 0.6f
+                if (sameColumn) {
+                    val upper = if (a.textRect.top <= b.textRect.top) firstW else secondW
+                    val lower = if (upper === firstW) secondW else firstW
+                    val gap = (lower.candidate.textRect.top - upper.candidate.textRect.bottom).toFloat()
+                    if (gap <= lineHeight * 2.0f) {
+                        return buildMerged(
+                            upper,
+                            lower,
+                            joinFragmentText(upper.candidate.text.trim(), lower.candidate.text.trim())
+                        )
+                    }
+                }
+            }
+
+            val left = if (a.textRect.left <= b.textRect.left) firstW else secondW
+            val right = if (left === firstW) secondW else firstW
+            val leftRect = left.candidate.textRect
+            val rightRect = right.candidate.textRect
+            val vOverlap = minOf(leftRect.bottom, rightRect.bottom) - maxOf(leftRect.top, rightRect.top)
+            val minH = minOf(leftRect.height(), rightRect.height()).coerceAtLeast(1)
+            val hGap = (rightRect.left - leftRect.right).toFloat()
+            val vOverlapThreshold = if (verticalCjkMode) 0.35f else 0.5f
+            val hGapLimit = if (verticalCjkMode) 1.5f else 1.0f
+            if (vOverlap >= minH * vOverlapThreshold &&
+                hGap <= lineHeight * hGapLimit &&
+                hGap > -lineHeight * 0.5f
+            ) {
+                val first = if (verticalCjkMode) right else left
+                val second = if (verticalCjkMode) left else right
+                return buildMerged(
+                    first,
+                    second,
+                    joinFragmentText(first.candidate.text.trim(), second.candidate.text.trim())
+                )
+            }
+
+            if (!verticalCjkMode) {
+                val upper = if (a.textRect.top <= b.textRect.top) firstW else secondW
+                val lower = if (upper === firstW) secondW else firstW
+                val gap = (lower.candidate.textRect.top - upper.candidate.textRect.bottom).toFloat()
+                if (gap > lineHeight * 2.0f) return null
+                val interW = minOf(upper.candidate.textRect.right, lower.candidate.textRect.right) -
+                    maxOf(upper.candidate.textRect.left, lower.candidate.textRect.left)
+                if (interW < minOf(upper.candidate.textRect.width(), lower.candidate.textRect.width()) * 0.30f) {
+                    return null
+                }
+                return buildMerged(
+                    upper,
+                    lower,
+                    joinFragmentText(upper.candidate.text.trim(), lower.candidate.text.trim())
+                )
+            }
+            return null
+        }
+
+        val sortedInput = if (verticalCjkMode) {
+            filtered.sortedWith(
+                compareByDescending<BubbleCandidate> { it.textRect.right }
+                    .thenBy { it.textRect.top }
+            )
+        } else {
+            filtered.sortedWith(
+                compareBy({ it.textRect.top }, { it.textRect.left })
+            )
+        }
+        val working = sortedInput.map {
+            WorkingCandidate(it, it.textRect.height().coerceAtLeast(1).toFloat())
+        }.toMutableList()
+
+        var changed = true
+        while (changed) {
+            changed = false
+            mergeLoop@ for (i in working.indices) {
+                for (j in i + 1 until working.size) {
+                    val mergedPair = tryMerge(working[i], working[j]) ?: continue
+                    working[i] = mergedPair
+                    working.removeAt(j)
+                    changed = true
+                    break@mergeLoop
+                }
+            }
+        }
+
+        val consolidated = mutableListOf<WorkingCandidate>()
+        for (item in working) {
+            val candidate = item.candidate
+            val sameTargetIndex = consolidated.indexOfFirst { existingW ->
+                val existing = existingW.candidate
+                if (!sameBalloon(existing.bubbleBounds, candidate.bubbleBounds)) {
+                    return@indexOfFirst false
+                }
+
+                val lineHeight = minOf(existingW.lineHeightPx, item.lineHeightPx).coerceAtLeast(1f)
+                val gapY = if (candidate.textRect.top > existing.textRect.bottom) {
+                    (candidate.textRect.top - existing.textRect.bottom).toFloat()
+                } else if (existing.textRect.top > candidate.textRect.bottom) {
+                    (existing.textRect.top - candidate.textRect.bottom).toFloat()
+                } else 0f
+
+                val gapX = if (candidate.textRect.left > existing.textRect.right) {
+                    (candidate.textRect.left - existing.textRect.right).toFloat()
+                } else if (existing.textRect.left > candidate.textRect.right) {
+                    (existing.textRect.left - candidate.textRect.right).toFloat()
+                } else 0f
+
+                val bubbleH = existing.bubbleBounds.height().toFloat()
+                val bubbleW = existing.bubbleBounds.width().toFloat()
+                val isTallTwinBubble = bubbleH > bubbleW * 1.30f
+
+                // DİKEY AYRIK İKİZ BALON KORUMASI:
+                // İki metin bloğu arasındaki boşluk normal satır aralığını (> 2.5 * lineHeight) aşıyorsa
+                // ayrı loblar olarak korunur; aşağıda bubbleBounds bölünerek çakışma engellenir.
+                if (isTallTwinBubble && gapY > lineHeight * 2.5f) {
+                    return@indexOfFirst false
+                }
+
+                val horizThreshold = if (verticalCjkMode) {
+                    minOf(existing.textRect.width(), candidate.textRect.width()).coerceAtLeast(1).toFloat() * 2.5f
+                } else {
+                    lineHeight * 2.5f
+                }
+                if (gapY <= lineHeight * 2.5f && gapX <= horizThreshold) {
+                    return@indexOfFirst true
+                }
+
+                val inter = overlapArea(existing.targetBox, candidate.targetBox)
+                val minArea = minOf(areaOf(existing.targetBox), areaOf(candidate.targetBox)).coerceAtLeast(1L)
+                inter.toFloat() / minArea >= 0.55f &&
+                    gapY <= lineHeight * 2.5f &&
+                    gapX <= horizThreshold
+            }
+            if (sameTargetIndex < 0) {
+                consolidated.add(item)
+                continue
+            }
+            val existingW = consolidated[sameTargetIndex]
+            val existing = existingW.candidate
+            val firstBeforeSecond = if (verticalCjkMode) {
+                existing.textRect.right >= candidate.textRect.right
+            } else {
+                existing.textRect.top < candidate.textRect.top ||
+                    (existing.textRect.top == candidate.textRect.top && existing.textRect.left <= candidate.textRect.left)
+            }
+            val joinedText = when {
+                existing.text.contains(candidate.text, ignoreCase = true) -> existing.text
+                candidate.text.contains(existing.text, ignoreCase = true) -> candidate.text
+                else -> joinText(existing.text, candidate.text, firstBeforeSecond)
+            }
+            consolidated[sameTargetIndex] = buildMerged(existingW, item, joinedText)
+        }
+
+        val cleaned = filterGhostSingleCharFragments(consolidated.map { it.candidate })
+        return ensureNonOverlappingBubbleOwners(cleaned)
+    }
+
+    /**
+     * Guarantees that two surviving candidates never share the same full `bubbleBounds`.
+     * Twin-lobe balloons are split cleanly at the midpoint (`splitY` or `splitX`) so
+     * ReaderScreen lays out and centers each translation inside its own half.
+     */
+    fun ensureNonOverlappingBubbleOwners(input: List<BubbleCandidate>): List<BubbleCandidate> {
+        if (input.size <= 1) return input
+
+        val parent = IntArray(input.size) { it }
+        fun find(x: Int): Int {
+            var cur = x
+            while (parent[cur] != cur) {
+                parent[cur] = parent[parent[cur]]
+                cur = parent[cur]
+            }
+            return cur
+        }
+        fun union(a: Int, b: Int) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) parent[rb] = ra
+        }
+
+        for (i in input.indices) {
+            for (j in i + 1 until input.size) {
+                if (sameBalloon(input[i].bubbleBounds, input[j].bubbleBounds)) {
+                    union(i, j)
+                }
+            }
+        }
+
+        val groups = input.indices.groupBy { find(it) }
+        val result = input.toMutableList()
+
+        for ((_, memberIndices) in groups) {
+            if (memberIndices.size <= 1) continue
+
+            val canonicalEnvelope = memberIndices
+                .map { input[it].bubbleBounds }
+                .maxByOrNull { areaOf(it) }
+                ?.let(::Rect) ?: continue
+            if (canonicalEnvelope.isEmpty) continue
+
+            val verticalSorted = memberIndices.sortedWith(
+                compareBy<Int> { input[it].textRect.top }.thenBy { input[it].textRect.left }
+            )
+            val cleanlyVerticallySeparated = verticalSorted.zipWithNext().all { (aIdx, bIdx) ->
+                input[aIdx].textRect.bottom <= input[bIdx].textRect.top
+            }
+
+            val horizontalSorted = memberIndices.sortedWith(
+                compareBy<Int> { input[it].textRect.left }.thenBy { input[it].textRect.top }
+            )
+            val cleanlyHorizontallySeparated = horizontalSorted.zipWithNext().all { (aIdx, bIdx) ->
+                input[aIdx].textRect.right <= input[bIdx].textRect.left
+            }
+
+            if (cleanlyVerticallySeparated || !cleanlyHorizontallySeparated) {
+                val splitYs = IntArray(verticalSorted.size - 1)
+                for (k in 0 until verticalSorted.size - 1) {
+                    val prev = input[verticalSorted[k]].textRect
+                    val next = input[verticalSorted[k + 1]].textRect
+                    val rawSplit = if (prev.bottom <= next.top) {
+                        (prev.bottom + next.top) / 2
+                    } else {
+                        (prev.centerY() + next.centerY()) / 2
+                    }
+                    val minSplit = if (k == 0) canonicalEnvelope.top + 1 else splitYs[k - 1] + 1
+                    val maxSplit = (canonicalEnvelope.bottom - 1).coerceAtLeast(minSplit)
+                    splitYs[k] = rawSplit.coerceIn(minSplit, maxSplit)
+                }
+
+                for (k in verticalSorted.indices) {
+                    val idx = verticalSorted[k]
+                    val cand = input[idx]
+                    val segTop = if (k == 0) minOf(canonicalEnvelope.top, cand.textRect.top) else splitYs[k - 1]
+                    val segBottom = if (k == verticalSorted.lastIndex) {
+                        maxOf(canonicalEnvelope.bottom, cand.textRect.bottom)
+                    } else {
+                        splitYs[k]
+                    }
+                    val segLeft = minOf(canonicalEnvelope.left, cand.textRect.left)
+                    val segRight = maxOf(canonicalEnvelope.right, cand.textRect.right)
+                    val splitBounds = Rect(
+                        segLeft,
+                        segTop,
+                        segRight.coerceAtLeast(segLeft + 1),
+                        segBottom.coerceAtLeast(segTop + 1)
+                    )
+                    val slicedContour = sliceContourVertically(cand.contourProfile, canonicalEnvelope, splitBounds)
+                    val updatedTarget = computeSplitTargetBox(cand, splitBounds, slicedContour)
+                    result[idx] = cand.copy(
+                        targetBox = updatedTarget,
+                        bubbleBounds = splitBounds,
+                        contourProfile = slicedContour
+                    )
+                }
+            } else {
+                val splitXs = IntArray(horizontalSorted.size - 1)
+                for (k in 0 until horizontalSorted.size - 1) {
+                    val prev = input[horizontalSorted[k]].textRect
+                    val next = input[horizontalSorted[k + 1]].textRect
+                    val rawSplit = (prev.right + next.left) / 2
+                    val minSplit = if (k == 0) canonicalEnvelope.left + 1 else splitXs[k - 1] + 1
+                    val maxSplit = (canonicalEnvelope.right - 1).coerceAtLeast(minSplit)
+                    splitXs[k] = rawSplit.coerceIn(minSplit, maxSplit)
+                }
+
+                for (k in horizontalSorted.indices) {
+                    val idx = horizontalSorted[k]
+                    val cand = input[idx]
+                    val segLeft = if (k == 0) minOf(canonicalEnvelope.left, cand.textRect.left) else splitXs[k - 1]
+                    val segRight = if (k == horizontalSorted.lastIndex) {
+                        maxOf(canonicalEnvelope.right, cand.textRect.right)
+                    } else {
+                        splitXs[k]
+                    }
+                    val segTop = minOf(canonicalEnvelope.top, cand.textRect.top)
+                    val segBottom = maxOf(canonicalEnvelope.bottom, cand.textRect.bottom)
+                    val splitBounds = Rect(
+                        segLeft,
+                        segTop,
+                        segRight.coerceAtLeast(segLeft + 1),
+                        segBottom.coerceAtLeast(segTop + 1)
+                    )
+                    val slicedContour = sliceContourVertically(cand.contourProfile, canonicalEnvelope, splitBounds)
+                    val updatedTarget = computeSplitTargetBox(cand, splitBounds, slicedContour)
+                    result[idx] = cand.copy(
+                        targetBox = updatedTarget,
+                        bubbleBounds = splitBounds,
+                        contourProfile = slicedContour
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    private fun computeSplitTargetBox(
+        cand: BubbleCandidate,
+        splitBounds: Rect,
+        contourProfile: ContourScanlineProfile?
+    ): Rect {
+        val isRect = !cand.isBubble || (contourProfile?.isRectangularLike == true)
+        val laidOut = if (cand.isBubble) {
+            BubbleLayoutGeometry.centeredLayoutBox(cand.textRect, splitBounds, isRectangular = isRect)
+        } else {
+            null
+        }
+        if (laidOut != null && !laidOut.isEmpty) {
+            val clamped = Rect(laidOut)
+            if (clamped.intersect(splitBounds) && !clamped.isEmpty) {
+                return clamped
+            }
+        }
+        val textClamped = Rect(cand.textRect)
+        if (textClamped.intersect(splitBounds) && !textClamped.isEmpty) {
+            return textClamped
+        }
+        return Rect(splitBounds)
+    }
+
+    private fun sliceContourVertically(
+        profile: ContourScanlineProfile?,
+        origBounds: Rect,
+        subBounds: Rect
+    ): ContourScanlineProfile? {
+        if (profile == null || !profile.isUsable) return null
+        val origW = origBounds.width().toFloat()
+        val origH = origBounds.height().toFloat()
+        val subW = subBounds.width().toFloat()
+        val subH = subBounds.height().toFloat()
+        if (origW <= 0f || origH <= 0f || subW <= 0f || subH <= 0f || profile.rowCount <= 0) return null
+
+        val outRows = profile.rowCount.coerceAtLeast(16)
+        val lefts = FloatArray(outRows)
+        val rights = FloatArray(outRows)
+        var validCount = 0
+        var centerSumX = 0f
+        var centerSumY = 0f
+        for (r in 0 until outRows) {
+            val subFrac = (r + 0.5f) / outRows.toFloat()
+            val y = subBounds.top + subFrac * subH
+            val origFrac = ((y - origBounds.top) / origH).coerceIn(0f, 0.9999f)
+            val srcRow = (origFrac * profile.rowCount).toInt().coerceIn(0, profile.rowCount - 1)
+            val absL = origBounds.left + profile.rowLeftFractions[srcRow] * origW
+            val absR = origBounds.left + profile.rowRightFractions[srcRow] * origW
+            val l = ((absL - subBounds.left) / subW).coerceIn(0f, 1f)
+            val rFrac = ((absR - subBounds.left) / subW).coerceIn(0f, 1f)
+            lefts[r] = l
+            rights[r] = rFrac
+            if (rFrac > l) {
+                validCount++
+                centerSumX += (l + rFrac) * 0.5f
+                centerSumY += subFrac
+            }
+        }
+        if (validCount < 2) return null
+        return ContourScanlineProfile(
+            rowLeftFractions = lefts,
+            rowRightFractions = rights,
+            opticalCenterX = (centerSumX / validCount).coerceIn(0.1f, 0.9f),
+            opticalCenterY = (centerSumY / validCount).coerceIn(0.1f, 0.9f)
+        ).takeIf { it.isUsable }
+    }
+}
+
+internal object FallbackBubbleSupport {
+
+    fun shouldRunFallbackLineScan(
+        isPpOcrAny: Boolean,
+        regionCount: Int,
+        primaryBlockCount: Int
+    ): Boolean = isPpOcrAny && (regionCount == 0 || (primaryBlockCount == 0 && regionCount > 0))
+
+    fun selectContainingBalloon(textRect: Rect, balloonBoxes: List<Rect>): Rect? {
+        if (textRect.isEmpty || balloonBoxes.isEmpty()) return null
+        val textArea = BubbleCandidateMerger.areaOf(textRect).coerceAtLeast(1L)
+        val scored = balloonBoxes.filter { !it.isEmpty }.map { bBox ->
+            val coverage = BubbleCandidateMerger.overlapArea(textRect, bBox).toFloat() / textArea
+            val containsCenter = bBox.contains(textRect.centerX(), textRect.centerY())
+            val score = coverage +
+                (if (containsCenter) 0.08f else 0f) +
+                (if (coverage >= 0.95f) 0.04f else 0f)
+            Triple(bBox, score, BubbleCandidateMerger.areaOf(bBox))
+        }
+        val comparator = compareBy<Triple<Rect, Float, Long>> { it.second }
+            .thenByDescending { it.third }
+        val acceptable = scored.filter { it.second >= 0.35f }
+        return acceptable.maxWithOrNull(comparator)?.first
+    }
+
+    fun rectangularContourProfile(rows: Int = 16): ContourScanlineProfile {
+        val safeRows = rows.coerceAtLeast(4)
+        return ContourScanlineProfile(
+            rowLeftFractions = FloatArray(safeRows) { 0.02f },
+            rowRightFractions = FloatArray(safeRows) { 0.98f },
+            opticalCenterX = 0.5f,
+            opticalCenterY = 0.5f
+        )
+    }
+
+    fun resolveNonBalloonContour(
+        bitmap: Bitmap,
+        textBounds: Rect,
+        bubbleBounds: Rect,
+        isDarkBubble: Boolean,
+        dialogueLabel: String?
+    ): ContourScanlineProfile? {
+        val isNarrationTextBox = dialogueLabel.equals("text", ignoreCase = true)
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0 || bubbleBounds.isEmpty) {
+            return if (isNarrationTextBox) rectangularContourProfile() else null
+        }
+        val extracted = BubbleContourExtractor.extractFromBitmap(
+            bitmap = bitmap,
+            bubbleBox = bubbleBounds,
+            anchorBox = textBounds,
+            pageOriginalWidth = bitmap.width.toFloat(),
+            pageOriginalHeight = bitmap.height.toFloat(),
+            isDarkBubble = isDarkBubble
+        )?.takeIf { it.isUsable }
+        if (isNarrationTextBox) {
+            return extracted?.takeIf { it.isRectangularLike } ?: rectangularContourProfile()
+        }
+        return extracted ?: BubbleContourExtractor.detectRectangularFrameFromBitmap(
+            bitmap = bitmap,
+            bubbleBox = bubbleBounds,
+            pageOriginalWidth = bitmap.width.toFloat(),
+            pageOriginalHeight = bitmap.height.toFloat()
+        )
+    }
+
+    fun mergeOcrBlocksWithFallback(
+        primary: List<TranslationService.RectAndText>,
+        fallback: List<TranslationService.RectAndText>
+    ): List<TranslationService.RectAndText> {
+        val merged = primary.filter { !it.rect.isEmpty && it.text.isNotBlank() }.toMutableList()
+        if (fallback.isEmpty()) return merged
+
+        for (fb in fallback) {
+            if (fb.rect.isEmpty || fb.text.isBlank()) continue
+            val fbArea = BubbleCandidateMerger.areaOf(fb.rect).coerceAtLeast(1L)
+            val duplicatesExisting = merged.any { existing ->
+                val inter = BubbleCandidateMerger.overlapArea(fb.rect, existing.rect)
+                if (inter <= 0L) return@any false
+                val existArea = BubbleCandidateMerger.areaOf(existing.rect).coerceAtLeast(1L)
+                val unionArea = (fbArea + existArea - inter).coerceAtLeast(1L)
+                val iou = inter.toFloat() / unionArea
+                val fbCoverage = inter.toFloat() / fbArea
+                val existCoverage = inter.toFloat() / existArea
+                iou >= 0.30f ||
+                    fbCoverage >= 0.45f ||
+                    existCoverage >= 0.45f ||
+                    existing.rect.contains(fb.rect.centerX(), fb.rect.centerY()) ||
+                    fb.rect.contains(existing.rect.centerX(), existing.rect.centerY())
+            }
+            if (!duplicatesExisting) {
+                merged.add(fb)
+            }
+        }
+        return merged
+    }
+
+    fun isBubbleInteriorDark(bitmap: Bitmap, bubbleRect: Rect?): Boolean {
+        if (bitmap.isRecycled || bubbleRect == null || bubbleRect.width() < 8 || bubbleRect.height() < 8) {
+            return false
+        }
+        val rimMedian = sampleRimMedianLuma(bitmap, bubbleRect)
+        if (rimMedian != null && rimMedian >= 200f) {
+            return false
+        }
+        val insetX = (bubbleRect.width() * 0.12f).toInt().coerceAtLeast(1)
+        val insetY = (bubbleRect.height() * 0.12f).toInt().coerceAtLeast(1)
+        val sLeft = (bubbleRect.left + insetX).coerceIn(0, bitmap.width - 1)
+        val sRight = (bubbleRect.right - insetX).coerceIn(sLeft, bitmap.width - 1)
+        val sTop = (bubbleRect.top + insetY).coerceIn(0, bitmap.height - 1)
+        val sBottom = (bubbleRect.bottom - insetY).coerceIn(sTop, bitmap.height - 1)
+        val stepX = maxOf(1, (sRight - sLeft) / 6)
+        val stepY = maxOf(1, (sBottom - sTop) / 6)
+        val lums = ArrayList<Float>(49)
+        var dark = 0
+        for (sy in sTop..sBottom step stepY) {
+            for (sx in sLeft..sRight step stepX) {
+                val px = bitmap.getPixel(sx, sy)
+                val lum = Color.red(px) * 0.299f + Color.green(px) * 0.587f + Color.blue(px) * 0.114f
+                lums.add(lum)
+                if (lum < 65f) dark++
+            }
+        }
+        if (lums.isEmpty()) return false
+        if (dark * 100 >= lums.size * 55) return true
+
+        lums.sort()
+        val p05 = lums[((lums.size - 1) * 0.05f).toInt().coerceIn(0, lums.size - 1)]
+        val median = lums[lums.size / 2]
+        val p95 = lums[((lums.size - 1) * 0.95f).toInt().coerceIn(0, lums.size - 1)]
+        val hasStrongDarkInk = p05 < 55f && (median - p05) >= 60f
+        if (hasStrongDarkInk && (rimMedian == null || rimMedian >= 165f)) {
+            return false
+        }
+        return median < 198f && p95 >= 205f && (p95 - median) >= 42f
+    }
+
+    /**
+     * Detects dark panels or colored/semi-transparent bubbles carrying white/light text
+     * by comparing the immediate outer rim luma against bright interior text strokes.
+     */
+    fun isColoredOrDarkWithLightText(bitmap: Bitmap, textRect: Rect): Boolean {
+        if (bitmap.isRecycled || textRect.isEmpty || bitmap.width < 8 || bitmap.height < 8) return false
+        val rimMedian = sampleRimMedianLuma(bitmap, textRect) ?: return false
+        if (rimMedian < 85f) return true
+        if (rimMedian >= 198f) return false
+
+        val iLeft = textRect.left.coerceIn(0, bitmap.width - 1)
+        val iRight = textRect.right.coerceIn(iLeft, bitmap.width - 1)
+        val iTop = textRect.top.coerceIn(0, bitmap.height - 1)
+        val iBottom = textRect.bottom.coerceIn(iTop, bitmap.height - 1)
+        val stepX = maxOf(1, (iRight - iLeft) / 8)
+        val stepY = maxOf(1, (iBottom - iTop) / 8)
+        val innerLums = ArrayList<Float>(81)
+        for (sy in iTop..iBottom step stepY) {
+            for (sx in iLeft..iRight step stepX) {
+                val px = bitmap.getPixel(sx, sy)
+                innerLums.add(Color.red(px) * 0.299f + Color.green(px) * 0.587f + Color.blue(px) * 0.114f)
+            }
+        }
+        if (innerLums.isEmpty()) return false
+        innerLums.sort()
+        val p95 = innerLums[((innerLums.size - 1) * 0.95f).toInt().coerceIn(0, innerLums.size - 1)]
+        return p95 >= 205f && (p95 - rimMedian) >= 42f
+    }
+
+    /**
+     * Prevents `refineBubbleBounds` from spilling outside semi-transparent colored bubbles
+     * or borderless dark panels when no YOLO container box exists.
+     */
+    fun boundFallbackRefinedBox(
+        bitmap: Bitmap,
+        textRect: Rect,
+        rawRefined: Rect,
+        isDarkBubble: Boolean
+    ): Rect {
+        if (textRect.isEmpty || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return rawRefined
+        }
+        val maxPadX = (textRect.width() * 0.14f).toInt().coerceIn(4, 16)
+        val maxPadY = (textRect.height() * 0.14f).toInt().coerceIn(4, 14)
+        val safeClamp = Rect(
+            (textRect.left - maxPadX).coerceAtLeast(0),
+            (textRect.top - maxPadY).coerceAtLeast(0),
+            (textRect.right + maxPadX).coerceAtMost(bitmap.width),
+            (textRect.bottom + maxPadY).coerceAtMost(bitmap.height)
+        )
+        val rimMedian = sampleRimMedianLuma(bitmap, textRect) ?: 255f
+        val shouldTightClamp = isDarkBubble || rimMedian < 200f
+        val innerLeft = textRect.left.coerceIn(safeClamp.left, safeClamp.right)
+        val innerTop = textRect.top.coerceIn(safeClamp.top, safeClamp.bottom)
+        val innerRight = textRect.right.coerceIn(innerLeft, safeClamp.right)
+        val innerBottom = textRect.bottom.coerceIn(innerTop, safeClamp.bottom)
+        val clampedRefined = Rect(
+            rawRefined.left.coerceIn(safeClamp.left, innerLeft),
+            rawRefined.top.coerceIn(safeClamp.top, innerTop),
+            rawRefined.right.coerceIn(innerRight, safeClamp.right),
+            rawRefined.bottom.coerceIn(innerBottom, safeClamp.bottom)
+        )
+        val withinControlledExpansion = rawRefined.width() <= (textRect.width() * 2.4f).toInt() &&
+            rawRefined.height() <= (textRect.height() * 2.4f).toInt()
+        if (shouldTightClamp) {
+            if (withinControlledExpansion &&
+                isMostlyUniformBubbleFill(bitmap, rawRefined, isDarkBubble, rimMedian)
+            ) {
+                return rawRefined
+            }
+            return clampedRefined
+        }
+
+        // For light bubbles, reject runaway expansion when the expanded area isn't uniform light paper.
+        if (!withinControlledExpansion && !isMostlyUniformLightFill(bitmap, rawRefined)) {
+            return clampedRefined
+        }
+        return rawRefined
+    }
+
+    /**
+     * Orders translated candidates by panel-aware manga (RTL) or webtoon/English (LTR)
+     * reading order so batched LLM translation sees coherent dialogue flow.
+     */
+    fun sortCandidatesByPanelReadingOrder(
+        candidates: List<BubbleCandidate>,
+        pagePanels: List<Rect>,
+        originLang: String
+    ): List<BubbleCandidate> {
+        if (candidates.size <= 1) return candidates
+        val isRtl = originLang.equals("Japonca", ignoreCase = true) ||
+            originLang.equals("Japanese", ignoreCase = true)
+
+        fun <T> orderByTierAndColumn(items: List<Pair<T, Rect>>): List<T> {
+            if (items.size <= 1) return items.map { it.first }
+            val byTop = items.sortedWith(compareBy<Pair<T, Rect>> { it.second.top }.thenBy { it.second.left })
+            val tiers = ArrayList<MutableList<Pair<T, Rect>>>()
+            var tierTop = byTop[0].second.top
+            var tierBottom = byTop[0].second.bottom
+            var currentTier = mutableListOf(byTop[0])
+            for (i in 1 until byTop.size) {
+                val item = byTop[i]
+                val rect = item.second
+                val minH = minOf(rect.height(), (tierBottom - tierTop).coerceAtLeast(1))
+                val overlapsTierVertically = rect.top < tierBottom - (minH * 0.20f).toInt()
+                if (overlapsTierVertically) {
+                    currentTier.add(item)
+                    if (rect.bottom > tierBottom) tierBottom = rect.bottom
+                } else {
+                    tiers.add(currentTier)
+                    currentTier = mutableListOf(item)
+                    tierTop = rect.top
+                    tierBottom = rect.bottom
+                }
+            }
+            tiers.add(currentTier)
+
+            val ordered = ArrayList<T>(items.size)
+            for (tier in tiers) {
+                if (tier.size <= 1) {
+                    ordered.add(tier[0].first)
+                    continue
+                }
+                val sortedTier = if (isRtl) {
+                    tier.sortedWith(compareByDescending<Pair<T, Rect>> { it.second.right }.thenBy { it.second.top })
+                } else {
+                    tier.sortedWith(compareBy<Pair<T, Rect>> { it.second.left }.thenBy { it.second.top })
+                }
+                val columns = ArrayList<MutableList<Pair<T, Rect>>>()
+                var colLeft = sortedTier[0].second.left
+                var colRight = sortedTier[0].second.right
+                var currentCol = mutableListOf(sortedTier[0])
+                for (i in 1 until sortedTier.size) {
+                    val item = sortedTier[i]
+                    val rect = item.second
+                    val minW = minOf(rect.width(), (colRight - colLeft).coerceAtLeast(1))
+                    val overlapsColumn = if (isRtl) {
+                        rect.right > colLeft + (minW * 0.25f).toInt()
+                    } else {
+                        rect.left < colRight - (minW * 0.25f).toInt()
+                    }
+                    if (overlapsColumn) {
+                        currentCol.add(item)
+                        if (rect.left < colLeft) colLeft = rect.left
+                        if (rect.right > colRight) colRight = rect.right
+                    } else {
+                        columns.add(currentCol)
+                        currentCol = mutableListOf(item)
+                        colLeft = rect.left
+                        colRight = rect.right
+                    }
+                }
+                columns.add(currentCol)
+
+                for (col in columns) {
+                    col.sortWith(
+                        compareBy<Pair<T, Rect>> { it.second.top }
+                            .thenBy { if (isRtl) -it.second.right else it.second.left }
+                    )
+                    for (entry in col) ordered.add(entry.first)
+                }
+            }
+            return ordered
+        }
+
+        val validPanels = pagePanels.filter { !it.isEmpty }
+        if (validPanels.isEmpty()) {
+            return orderByTierAndColumn(
+                candidates.map { cand ->
+                    val box = cand.bubbleBounds.takeUnless { it.isEmpty } ?: cand.textRect
+                    cand to box
+                }
+            )
+        }
+
+        val groupedByPanel = HashMap<Int, MutableList<BubbleCandidate>>()
+        val unassigned = ArrayList<Pair<List<BubbleCandidate>, Rect>>()
+        for (cand in candidates) {
+            val box = cand.textRect.takeUnless { it.isEmpty } ?: cand.bubbleBounds
+            val boxArea = BubbleCandidateMerger.areaOf(box).coerceAtLeast(1L)
+            var bestPanelIdx = -1
+            var bestScore = 0f
+            var bestPanelArea = Long.MAX_VALUE
+            for ((pIdx, panel) in validPanels.withIndex()) {
+                val inter = BubbleCandidateMerger.overlapArea(box, panel)
+                val coverage = inter.toFloat() / boxArea
+                val containsCenter = panel.contains(box.centerX(), box.centerY())
+                val score = coverage + if (containsCenter) 0.08f else 0f
+                val panelArea = BubbleCandidateMerger.areaOf(panel)
+                if (score >= 0.20f &&
+                    (score > bestScore || (score == bestScore && panelArea < bestPanelArea))
+                ) {
+                    bestScore = score
+                    bestPanelIdx = pIdx
+                    bestPanelArea = panelArea
+                }
+            }
+            if (bestPanelIdx >= 0) {
+                groupedByPanel.getOrPut(bestPanelIdx) { ArrayList() }.add(cand)
+            } else {
+                unassigned.add(listOf(cand) to box)
+            }
+        }
+
+        val readingUnits = ArrayList<Pair<List<BubbleCandidate>, Rect>>(groupedByPanel.size + unassigned.size)
+        for ((pIdx, panelCands) in groupedByPanel) {
+            val orderedInsidePanel = orderByTierAndColumn(
+                panelCands.map { cand ->
+                    val box = cand.bubbleBounds.takeUnless { it.isEmpty } ?: cand.textRect
+                    cand to box
+                }
+            )
+            readingUnits.add(orderedInsidePanel to validPanels[pIdx])
+        }
+        readingUnits.addAll(unassigned)
+        return orderByTierAndColumn(readingUnits).flatten()
+    }
+
+    private fun isMostlyUniformBubbleFill(
+        bitmap: Bitmap,
+        rect: Rect,
+        isDarkBubble: Boolean,
+        targetLum: Float
+    ): Boolean {
+        if (targetLum >= 195f && !isDarkBubble) {
+            return isMostlyUniformLightFill(bitmap, rect)
+        }
+        val left = rect.left.coerceIn(0, bitmap.width - 1)
+        val right = (rect.right - 1).coerceIn(left, bitmap.width - 1)
+        val top = rect.top.coerceIn(0, bitmap.height - 1)
+        val bottom = (rect.bottom - 1).coerceIn(top, bitmap.height - 1)
+        val stepX = maxOf(1, (right - left) / 8)
+        val stepY = maxOf(1, (bottom - top) / 8)
+        var total = 0
+        var matching = 0
+        var whitePaper = 0
+        for (sy in top..bottom step stepY) {
+            for (sx in left..right step stepX) {
+                val lum = pixelLuma(bitmap.getPixel(sx, sy))
+                total++
+                if (isDarkBubble && targetLum < 95f) {
+                    if (lum < 105f) matching++
+                    if (lum >= 210f) whitePaper++
+                } else {
+                    if (kotlin.math.abs(lum - targetLum) <= 35f || lum >= 205f) matching++
+                    if (lum >= 235f) whitePaper++
+                }
+            }
+        }
+        if (total <= 0) return false
+        return matching * 100 >= total * 68 && whitePaper * 100 <= total * 25
+    }
+
+    private fun sampleRimMedianLuma(bitmap: Bitmap, rect: Rect): Float? {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0 || rect.isEmpty) return null
+        val lums = ArrayList<Float>(64)
+        for (dist in intArrayOf(3, 6)) {
+            val left = (rect.left - dist).coerceIn(0, width - 1)
+            val top = (rect.top - dist).coerceIn(0, height - 1)
+            val right = (rect.right + dist).coerceIn(0, width - 1)
+            val bottom = (rect.bottom + dist).coerceIn(0, height - 1)
+            val stepX = maxOf(1, (right - left) / 6)
+            for (x in left..right step stepX) {
+                lums.add(pixelLuma(bitmap.getPixel(x, top)))
+                lums.add(pixelLuma(bitmap.getPixel(x, bottom)))
+            }
+            val stepY = maxOf(1, (bottom - top) / 6)
+            for (y in top..bottom step stepY) {
+                lums.add(pixelLuma(bitmap.getPixel(left, y)))
+                lums.add(pixelLuma(bitmap.getPixel(right, y)))
+            }
+        }
+        if (lums.isEmpty()) return null
+        lums.sort()
+        return lums[lums.size / 2]
+    }
+
+    private fun isMostlyUniformLightFill(bitmap: Bitmap, rect: Rect): Boolean {
+        val left = rect.left.coerceIn(0, bitmap.width - 1)
+        val right = rect.right.coerceIn(left, bitmap.width - 1)
+        val top = rect.top.coerceIn(0, bitmap.height - 1)
+        val bottom = rect.bottom.coerceIn(top, bitmap.height - 1)
+        val stepX = maxOf(1, (right - left) / 8)
+        val stepY = maxOf(1, (bottom - top) / 8)
+        var total = 0
+        var light = 0
+        for (sy in top..bottom step stepY) {
+            for (sx in left..right step stepX) {
+                total++
+                if (pixelLuma(bitmap.getPixel(sx, sy)) >= 195f) light++
+            }
+        }
+        return total > 0 && light * 100 >= total * 70
+    }
+
+    private fun pixelLuma(px: Int): Float =
+        Color.red(px) * 0.299f + Color.green(px) * 0.587f + Color.blue(px) * 0.114f
 }

@@ -46,8 +46,10 @@ object OverlayLayoutPolicy {
         minimum: SubtitleFit
     ): SubtitleFitChoice {
         if (original.fitsInside) return SubtitleFitChoice.ORIGINAL
-        if (hyphenated.fitsInside && hyphenated.fontSizeSp >= READABLE_SUBTITLE_SP) {
-            return SubtitleFitChoice.HYPHENATED
+        if (hyphenated.fitsInside && hyphenated.fontSizeSp >= READABLE_MIN_SP) {
+            if (!minimum.fitsInside || hyphenated.fontSizeSp >= minimum.fontSizeSp) {
+                return SubtitleFitChoice.HYPHENATED
+            }
         }
         if (minimum.fitsInside) return SubtitleFitChoice.MINIMUM
         return SubtitleFitChoice.FALLBACK
@@ -56,10 +58,30 @@ object OverlayLayoutPolicy {
     fun canForceTextToFit(fontSizeSp: Float, drawScale: Float): Boolean =
         fontSizeSp >= READABLE_MIN_SP && drawScale >= MIN_FORCED_DRAW_SCALE
 
+    const val MIN_READABLE_OVERLAY_WIDTH_DP = 44f
+    const val MIN_CHARS_PER_LINE_THRESHOLD = 3.2f
+
+    /**
+     * Detects uncontained micro-slivers below minimum readable font threshold.
+     * Tall vertical pill bubbles (`heightDp >= widthDp * 1.9f && widthDp >= 14f`)
+     * are valid vertical chambers and must not be widened into horizontal slivers.
+     */
+    fun isPathologicalSliver(
+        widthDp: Float,
+        heightDp: Float = 0f,
+        lineCount: Int = 0,
+        textLength: Int = 0
+    ): Boolean {
+        if (widthDp < 14f) return true
+        if (heightDp >= widthDp * 1.9f && widthDp >= 14f) return false
+        return widthDp < 24f
+    }
+
     fun shouldDrawBackground(
         hasText: Boolean,
         hasLayout: Boolean,
         fitsInside: Boolean,
-        forceTextToFitBox: Boolean
-    ): Boolean = hasText && hasLayout && (fitsInside || forceTextToFitBox)
+        forceTextToFitBox: Boolean,
+        isSliver: Boolean = false
+    ): Boolean = hasText && hasLayout && (fitsInside || forceTextToFitBox) && !isSliver
 }

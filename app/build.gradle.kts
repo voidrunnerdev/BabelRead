@@ -5,15 +5,18 @@ plugins {
 }
 
 android {
+    androidResources {
+        noCompress += "onnx"
+    }
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.babelread.app"
+    applicationId = "com.babelread.app.test"
     minSdk = 24
     targetSdk = 36
-    versionCode = 3
-    versionName = "0.1.2-beta"
+    versionCode = 4
+    versionName = "1.0.0"
 
     ndk {
       abiFilters += listOf("x86_64", "arm64-v8a")
@@ -47,7 +50,12 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      signingConfig = signingConfigs.getByName("debugConfig")
+      val localDebugKeystore = file("${rootDir}/debug.keystore")
+      signingConfig = if (localDebugKeystore.exists()) {
+        signingConfigs.getByName("debugConfig")
+      } else {
+        signingConfigs.getByName("debug")
+      }
     }
   }
   compileOptions {
